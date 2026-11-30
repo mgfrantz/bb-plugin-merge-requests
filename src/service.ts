@@ -136,6 +136,31 @@ export class MrService {
     }
   }
 
+  /**
+   * Best-effort repository detection for the side panel: the thread's
+   * checkout origin, or null when there is nothing to read. Never throws.
+   * When the caller gave no cwd, the thread's own environment checkout is it.
+   */
+  async detect(input: TargetInput = {}): Promise<RepoTarget | null> {
+    try {
+      let context: MrService = this;
+      if ((this.context.cwd == null || this.context.cwd.length === 0) && this.context.threadId != null) {
+        try {
+          const thread = await this.bb.sdk.threads.get({ threadId: this.context.threadId });
+          if (thread.environmentId != null) {
+            const environment = await this.bb.sdk.environments.get({ environmentId: thread.environmentId });
+            context = new MrService(this.bb, { threadId: this.context.threadId, cwd: environment.path }, {});
+          }
+        } catch {
+          // Fall through with the caller's context.
+        }
+      }
+      return await context.target(input);
+    } catch {
+      return null;
+    }
+  }
+
   async list(input: TargetInput & ListInput): Promise<CrSummary[]> {
     const target = await this.target(input);
     if (target.provider === "github") {
