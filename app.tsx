@@ -17,9 +17,9 @@ type Client = ReturnType<typeof useRpc<UiContract>>;
 const PANEL_ID = "merge-requests";
 const STORE_KEY = "bb-plugin-merge-requests:target";
 
-function loadTarget(): { provider: "github" | "gitlab"; repository: string } {
+function loadTarget(key: string): { provider: "github" | "gitlab"; repository: string } {
   try {
-    const raw = localStorage.getItem(STORE_KEY);
+    const raw = localStorage.getItem(key);
     if (raw != null) {
       const parsed = JSON.parse(raw) as { provider?: string; repository?: string };
       if (parsed.repository != null && parsed.repository.length > 0) {
@@ -99,8 +99,11 @@ function PanelTab(props: { threadId: string; params: unknown }) {
 
 function Panel({ threadId }: PluginNavPanelProps & { threadId?: string | null }) {
   const rpc = useRpc<UiContract>();
-  const [selection, setSelection] = useState(loadTarget);
+  /** Thread tabs remember per thread; the sidebar page keeps one shared choice. */
+  const storeKey = threadId != null && threadId.length > 0 ? `${STORE_KEY}:${threadId}` : STORE_KEY;
+  const [selection, setSelection] = useState(() => loadTarget(storeKey));
   const [repositoryDraft, setRepositoryDraft] = useState(selection.repository);
+  const [detected, setDetected] = useState(false);
   const [detecting, setDetecting] = useState(false);
   const [state, setState] = useState<"open" | "closed" | "merged" | "all">("open");
   const [rows, setRows] = useState<UiSummary[] | null>(null);
@@ -164,7 +167,7 @@ function Panel({ threadId }: PluginNavPanelProps & { threadId?: string | null })
     void loadList();
   }, [loadList]);
 
-  /** A thread tab prefills from the thread's own checkout when none is stored. */
+  /** A thread tab prefills from the thread's own checkout every time it opens. */
   const detectFromThread = useCallback(async () => {
     if (threadId == null || threadId.length === 0) return;
     setDetecting(true);
@@ -174,20 +177,21 @@ function Panel({ threadId }: PluginNavPanelProps & { threadId?: string | null })
         setRepositoryDraft(target.repository);
         setSelection({ provider: target.provider, repository: target.repository });
         localStorage.setItem(
-          STORE_KEY,
+          storeKey,
           JSON.stringify({ provider: target.provider, repository: target.repository }),
         );
+        setDetected(true);
       }
     } catch {
       // No checkout to read; the picker stays manual.
     } finally {
       setDetecting(false);
     }
-  }, [rpc, threadId]);
+  }, [rpc, threadId, storeKey]);
 
   useEffect(() => {
-    if (selection.repository.trim().length === 0 && threadId != null) void detectFromThread();
-    // Run once per thread on mount; explicit re-detection goes through the button.
+    // Always detect on open: the thread's own checkout beats the last-used repo.
+    if (threadId != null) void detectFromThread();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [threadId]);
 
@@ -198,10 +202,11 @@ function Panel({ threadId }: PluginNavPanelProps & { threadId?: string | null })
   const applyTarget = () => {
     const repository = repositoryDraft.trim().replace(/\.git$/, "");
     const next = { provider: selection.provider, repository };
-    localStorage.setItem(STORE_KEY, JSON.stringify(next));
+    localStorage.setItem(storeKey, JSON.stringify(next));
     setSelection(next);
     setSelected(null);
     setDetail(null);
+    setDetected(false);
   };
 
   /** One mutation at a time; every action refreshes the open views. */
@@ -258,14 +263,15 @@ function Panel({ threadId }: PluginNavPanelProps & { threadId?: string | null })
           </button>
         </div>
         {threadId != null && (
-          <div className="flex justify-end">
+          <div className="flex items-center justify-end gap-2">
+            {detected && <span className="text-[10px] text-neutral-400">from this thread's checkout</span>}
             <button
               type="button"
               className="text-[10px] text-neutral-400 underline disabled:opacity-50"
               disabled={detecting}
               onClick={() => void detectFromThread()}
             >
-              {detecting ? "detecting…" : "detect repository from this thread"}
+              {detecting ? "detecting…" : "detect repository"}
             </button>
           </div>
         )}
