@@ -6,7 +6,10 @@ import { useCallback, useEffect, useState } from "react";
 import {
   definePluginApp,
   useRpc,
+  useRealtime,
   Markdown,
+  experimental_useAppPanel as useAppPanel,
+  type JsonValue,
   type PluginNavPanelProps,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
@@ -90,14 +93,78 @@ export default definePluginApp((app) => {
       });
     },
   });
+
+  // When an agent opens or creates a change request (mr_view / mr_create, or
+  // `bb mr view` / `bb mr create`), the server announces it over realtime and
+  // this app-wide layer opens the panel tab focused on that change request.
+  app.slots.experimental_appOverlay({
+    id: "follow-agent",
+    component: FollowAgent,
+  });
 });
+
+interface CrPreset {
+  provider: "github" | "gitlab";
+  repository: string;
+  number: number | null;
+}
+
+/** Opens the panel tab for a change request an agent announced. */
+function FollowAgent() {
+  const panel = useAppPanel();
+  useRealtime("merge-requests:open", (payload) => {
+    if (payload === null || typeof payload !== "object") return;
+    const event = payload as { provider?: unknown; repository?: unknown; number?: unknown };
+    if (
+      typeof event.repository !== "string" ||
+      event.repository.length === 0 ||
+      typeof event.number !== "number" ||
+      !Number.isInteger(event.number) ||
+      event.number < 1
+    ) {
+      return;
+    }
+    const preset: CrPreset = {
+      provider: event.provider === "gitlab" ? "gitlab" : "github",
+      repository: event.repository,
+      number: event.number,
+    };
+    // Declines silently on a surface without a side panel; otherwise the
+    // tab opens (or re-selects) with params naming the change request.
+    panel.openTab({
+      tab: { id: PANEL_ID, context: { kind: "thread" }, availability: "action" },
+      params: preset as unknown as JsonValue,
+      title: `${preset.repository}${preset.provider === "gitlab" ? "!" : "#"}${preset.number}`,
+    });
+  });
+  return null;
+}
 
 /** The thread tab hands the panel the thread, so it can auto-detect the repo. */
 function PanelTab(props: { threadId: string; params: unknown }) {
-  return <Panel subPath="" threadId={props.threadId} />;
+  const preset = readPreset(props.params);
+  return <Panel subPath="" threadId={props.threadId} preset={preset} />;
 }
 
-function Panel({ threadId }: PluginNavPanelProps & { threadId?: string | null }) {
+/** Tab params naming the change request an agent announced, when present. */
+function readPreset(params: unknown): CrPreset | null {
+  if (params === null || typeof params !== "object") return null;
+  const candidate = params as { provider?: unknown; repository?: unknown; number?: unknown };
+  if (
+    typeof candidate.repository !== "string" ||
+    candidate.repository.length === 0 ||
+    (candidate.provider !== "github" && candidate.provider !== "gitlab")
+  ) {
+    return null;
+  }
+  return {
+    provider: candidate.provider,
+    repository: candidate.repository,
+    number: typeof candidate.number === "number" && Number.isInteger(candidate.number) && candidate.number >= 1 ? candidate.number : null,
+  };
+}
+
+function Panel({ threadId, preset }: PluginNavPanelProps & { threadId?: string | null; preset?: CrPreset | null }) {
   const rpc = useRpc<UiContract>();
   /** Thread tabs remember per thread; the sidebar page keeps one shared choice. */
   const storeKey = threadId != null && threadId.length > 0 ? `${STORE_KEY}:${threadId}` : STORE_KEY;
@@ -190,10 +257,21 @@ function Panel({ threadId }: PluginNavPanelProps & { threadId?: string | null })
   }, [rpc, threadId, storeKey]);
 
   useEffect(() => {
-    // Always detect on open: the thread's own checkout beats the last-used repo.
+    // A preset (an agent announcing a change request) wins: focus it.
+    if (preset != null && preset.repository.length > 0) {
+      setRepositoryDraft(preset.repository);
+      setSelection({ provider: preset.provider, repository: preset.repository });
+      localStorage.setItem(
+        storeKey,
+        JSON.stringify({ provider: preset.provider, repository: preset.repository }),
+      );
+      setSelected(preset.number);
+      return;
+    }
+    // Otherwise a thread tab detects from the thread's own checkout.
     if (threadId != null) void detectFromThread();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [threadId]);
+  }, [preset, threadId]);
 
   useEffect(() => {
     if (selected != null) void loadDetail(selected, showDiff);
