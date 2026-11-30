@@ -11,6 +11,7 @@ import {
   experimental_useAppPanel as useAppPanel,
   type JsonValue,
   type PluginNavPanelProps,
+  type PluginTimelineRendererProps,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { UiAuth, UiContract, UiDetail, UiSummary, UiTarget } from "./ui-contract.js";
@@ -101,12 +102,121 @@ export default definePluginApp((app) => {
     id: "follow-agent",
     component: FollowAgent,
   });
+
+  // The agent's mr_view / mr_create tool rows render as a change-request card
+  // with an "Open in panel" button — a click-driven path into the same tab.
+  app.slots.experimental_timelineRenderer({
+    kind: "tool",
+    component: MrToolCard,
+  });
 });
 
 interface CrPreset {
   provider: "github" | "gitlab";
   repository: string;
   number: number | null;
+}
+
+/** The agent's mr_view / mr_create tool rows become a change-request card. */
+const MR_TOOLS = new Set(["mr_view", "mr_create"]);
+
+function MrToolCard(props: PluginTimelineRendererProps) {
+  if (!MR_TOOLS.has(props.row.toolName ?? "") || props.row.completedAt == null) {
+    return <props.Original />;
+  }
+  const card = readCard(props.payload);
+  if (card === null) return <props.Original />;
+  return <CrCard card={card} />;
+}
+
+interface CrCardData {
+  provider: "github" | "gitlab";
+  repository: string;
+  number: number;
+  title: string;
+  url: string;
+  state: string;
+  checksState: string | null;
+  reviewDecision: string;
+}
+
+/** Tool rows carry `{ arguments, output }`; the output is our JSON summary. */
+function readCard(payload: JsonValue | undefined): CrCardData | null {
+  if (payload === null || typeof payload !== "object") return null;
+  const output = (payload as { output?: unknown }).output;
+  let data: unknown = output;
+  if (data != null && typeof data === "object" && Array.isArray((data as { content?: unknown }).content)) {
+    const parts = (data as { content: { type?: unknown; text?: unknown }[] }).content;
+    data = parts.find((part) => part.type === "text")?.text;
+  }
+  if (typeof data === "string") {
+    try {
+      data = JSON.parse(data) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  if (data === null || typeof data !== "object") return null;
+  const candidate = data as Partial<CrCardData>;
+  if (
+    (candidate.provider !== "github" && candidate.provider !== "gitlab") ||
+    typeof candidate.repository !== "string" ||
+    typeof candidate.number !== "number" ||
+    typeof candidate.title !== "string"
+  ) {
+    return null;
+  }
+  return {
+    provider: candidate.provider,
+    repository: candidate.repository,
+    number: candidate.number,
+    title: candidate.title,
+    url: typeof candidate.url === "string" ? candidate.url : "",
+    state: typeof candidate.state === "string" ? candidate.state : "open",
+    checksState: typeof candidate.checksState === "string" ? candidate.checksState : null,
+    reviewDecision: typeof candidate.reviewDecision === "string" ? candidate.reviewDecision : "none",
+  };
+}
+
+function CrCard({ card }: { card: CrCardData }) {
+  const panel = useAppPanel();
+  const ref = `${card.repository}${card.provider === "gitlab" ? "!" : "#"}${card.number}`;
+  const open = () => {
+    panel.openTab({
+      tab: { id: PANEL_ID, context: { kind: "thread" }, availability: "action" },
+      params: { provider: card.provider, repository: card.repository, number: card.number } as unknown as JsonValue,
+      title: ref,
+    });
+  };
+  return (
+    <div className="flex items-center justify-between gap-2 rounded border border-neutral-300 bg-neutral-50 px-2 py-1.5 dark:border-neutral-700 dark:bg-neutral-900">
+      <div className="min-w-0">
+        <div className="flex items-center gap-1.5">
+          <span className="font-mono text-[10px] text-neutral-500">{ref}</span>
+          <span className="truncate text-xs font-medium">{card.title}</span>
+        </div>
+        <div className="text-[10px] text-neutral-400">
+          {card.state}
+          {card.checksState != null && card.checksState !== "none" ? ` · ci ${card.checksState}` : ""}
+          {card.reviewDecision !== "none" ? ` · ${card.reviewDecision.replace("-", " ")}` : ""}
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        {card.url.length > 0 && (
+          <a className="text-[10px] text-neutral-400 underline" href={card.url} target="_blank" rel="noreferrer">
+            host
+          </a>
+        )}
+        <button
+          type="button"
+          className="rounded bg-neutral-800 px-2 py-1 text-[10px] text-white dark:bg-neutral-200 dark:text-black"
+          onClick={open}
+        >
+          Open in panel
+        </button>
+      </div>
+    </div>
+  );
 }
 
 /** Opens the panel tab for a change request an agent announced. */
