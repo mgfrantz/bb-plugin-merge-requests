@@ -7,6 +7,7 @@ import {
   definePluginApp,
   useRpc,
   useRealtime,
+  useBbNavigate,
   Markdown,
   experimental_useAppPanel as useAppPanel,
   type JsonValue,
@@ -222,7 +223,8 @@ function CrCard({ card }: { card: CrCardData }) {
 /** Opens the panel tab for a change request an agent announced. */
 function FollowAgent() {
   const panel = useAppPanel();
-  useRealtime("merge-requests:open", (payload) => {
+  const navigate = useBbNavigate();
+  useRealtime("merge-requests-open", (payload) => {
     if (payload === null || typeof payload !== "object") return;
     const event = payload as { provider?: unknown; repository?: unknown; number?: unknown };
     if (
@@ -239,13 +241,22 @@ function FollowAgent() {
       repository: event.repository,
       number: event.number,
     };
-    // Declines silently on a surface without a side panel; otherwise the
-    // tab opens (or re-selects) with params naming the change request.
-    panel.openTab({
+    const ref = `${preset.repository}${preset.provider === "gitlab" ? "!" : "#"}${preset.number}`;
+    // First: the side-panel tab of the surface this overlay renders in.
+    const opened = panel.openTab({
       tab: { id: PANEL_ID, context: { kind: "thread" }, availability: "action" },
       params: preset as unknown as JsonValue,
-      title: `${preset.repository}${preset.provider === "gitlab" ? "!" : "#"}${preset.number}`,
+      title: ref,
     });
+    if (opened) {
+      toast(`Opened ${ref} in the panel`);
+      return;
+    }
+    // Declined (no side panel here): the full panel page always exists.
+    navigate.toPluginPanel("mr", {
+      subPath: `open/${preset.provider}/${preset.repository}/${preset.number}`,
+    });
+    toast(`Opened ${ref} in the Merge Requests page`);
   });
   return null;
 }
@@ -274,7 +285,33 @@ function readPreset(params: unknown): CrPreset | null {
   };
 }
 
-function Panel({ threadId, preset }: PluginNavPanelProps & { threadId?: string | null; preset?: CrPreset | null }) {
+/**
+ * The panel route encodes a focused change request as
+ * `open/<provider>/<repository…>/<number>` — the repository may carry its own
+ * slashes, so everything between the provider and the final number is it.
+ */
+function readRoutePreset(subPath: string | undefined): CrPreset | null {
+  if (subPath == null || subPath.length === 0) return null;
+  const segments = subPath.split("/").map((segment) => {
+    try {
+      return decodeURIComponent(segment);
+    } catch {
+      return segment;
+    }
+  });
+  if (segments[0] !== "open" || segments.length < 4) return null;
+  const provider = segments[1];
+  const number = Number(segments[segments.length - 1]);
+  const repository = segments.slice(2, -1).join("/");
+  if ((provider !== "github" && provider !== "gitlab") || repository.length === 0) return null;
+  if (!Number.isInteger(number) || number < 1) return null;
+  return { provider, repository, number };
+}
+
+function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?: string | null; preset?: CrPreset | null }) {
+  // The follow-the-agent fallback encodes the change request in the route.
+  const routePreset = readRoutePreset(subPath);
+  const effectivePreset = preset ?? routePreset;
   const rpc = useRpc<UiContract>();
   /** Thread tabs remember per thread; the sidebar page keeps one shared choice. */
   const storeKey = threadId != null && threadId.length > 0 ? `${STORE_KEY}:${threadId}` : STORE_KEY;
@@ -367,21 +404,22 @@ function Panel({ threadId, preset }: PluginNavPanelProps & { threadId?: string |
   }, [rpc, threadId, storeKey]);
 
   useEffect(() => {
-    // A preset (an agent announcing a change request) wins: focus it.
-    if (preset != null && preset.repository.length > 0) {
-      setRepositoryDraft(preset.repository);
-      setSelection({ provider: preset.provider, repository: preset.repository });
+    // A preset (an agent announcing a change request, via tab params or the
+    // panel route) wins: focus it.
+    if (effectivePreset != null && effectivePreset.repository.length > 0) {
+      setRepositoryDraft(effectivePreset.repository);
+      setSelection({ provider: effectivePreset.provider, repository: effectivePreset.repository });
       localStorage.setItem(
         storeKey,
-        JSON.stringify({ provider: preset.provider, repository: preset.repository }),
+        JSON.stringify({ provider: effectivePreset.provider, repository: effectivePreset.repository }),
       );
-      setSelected(preset.number);
+      if (effectivePreset.number != null) setSelected(effectivePreset.number);
       return;
     }
     // Otherwise a thread tab detects from the thread's own checkout.
     if (threadId != null) void detectFromThread();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [preset, threadId]);
+  }, [effectivePreset, threadId]);
 
   useEffect(() => {
     if (selected != null) void loadDetail(selected, showDiff);

@@ -104,7 +104,7 @@ export function announceChangeRequest(
   ) {
     return;
   }
-  bb.realtime.publish("merge-requests:open", {
+  bb.realtime.publish("merge-requests-open", {
     provider: candidate.provider,
     repository: candidate.repository,
     number: candidate.number,
