@@ -70,6 +70,21 @@ export interface CrSummary {
   readonly pipelineUrl: string | null;
 }
 
+/** Lightweight change request shape fetched quickly for composer `#` autocomplete. */
+export interface CrMentionCandidate {
+  readonly provider: ProviderKind;
+  readonly repository: string;
+  readonly number: number;
+  readonly title: string;
+  readonly url: string;
+  readonly state: CrState;
+  readonly isDraft: boolean;
+  readonly headBranch: string;
+  readonly baseBranch: string;
+  readonly author: string | null;
+  readonly updatedAt: string;
+}
+
 export interface CrDetail extends CrSummary {
   readonly body: string;
   readonly reviewers: string[];

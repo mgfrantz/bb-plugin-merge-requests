@@ -1,7 +1,7 @@
-// The Merge Requests side panel: pick a repository, browse open/closed/merged
-// change requests, and act on one — comment, review, merge (with auto-merge),
-// label, close/reopen. All work happens through the plugin's server entry;
-// the panel holds no credentials.
+// The Merge Requests side panel, timeline cards, and thread context chip:
+// pick a repository, browse open/merged/closed change requests, inspect diffs
+// and checks, and comment, review, merge, or label — all styled with BB's live
+// theme tokens and host components.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   definePluginApp,
@@ -9,23 +9,39 @@ import {
   useRealtime,
   useBbNavigate,
   Markdown,
+  UrlLink,
   experimental_useAppPanel as useAppPanel,
+  experimental_usePluginId as usePluginId,
   experimental_Diff as Diff,
+  experimental_Icon as Icon,
   experimental_THREAD_CONTEXT_SEGMENT_GROUPS as SEGMENT_GROUPS,
+  type DiffViewMode,
   type JsonValue,
   type PluginNavPanelProps,
   type PluginTimelineRendererProps,
   type ExperimentalThreadContextSegmentProps,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
-import type { UiAuth, UiContract, UiDetail, UiSummary, UiTarget } from "./ui-contract.js";
+import type { UiAuth, UiContract, UiDetail, UiLabel, UiSummary, UiTarget } from "./ui-contract.js";
 
 type Client = ReturnType<typeof useRpc<UiContract>>;
+type ProviderKind = "github" | "gitlab";
+type ListFilterState = "open" | "merged" | "closed" | "all";
+type BadgeTone = "ok" | "merged" | "warn" | "bad" | "muted";
 
 const PANEL_ID = "merge-requests";
-const STORE_KEY = "bb-plugin-merge-requests:target";
 
-function loadTarget(key: string): { provider: "github" | "gitlab"; repository: string } {
+const BTN_BASE =
+  "inline-flex items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50";
+const BTN_PRIMARY = `${BTN_BASE} bg-primary px-2.5 py-1.5 text-primary-foreground hover:bg-primary/90`;
+const BTN_SECONDARY = `${BTN_BASE} border border-border bg-background px-2.5 py-1.5 text-foreground hover:bg-accent hover:text-accent-foreground`;
+const BTN_GHOST = `${BTN_BASE} px-2 py-1 text-muted-foreground hover:bg-accent hover:text-accent-foreground`;
+const BTN_OK = `${BTN_BASE} border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-emerald-600 hover:bg-emerald-500/15 dark:text-emerald-400`;
+const BTN_DANGER = `${BTN_BASE} border border-destructive/35 bg-destructive/10 px-2.5 py-1.5 text-destructive hover:bg-destructive/15`;
+const INPUT_BASE =
+  "rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+
+function loadTarget(key: string): { provider: ProviderKind; repository: string } {
   try {
     const raw = localStorage.getItem(key);
     if (raw != null) {
@@ -43,7 +59,15 @@ function loadTarget(key: string): { provider: "github" | "gitlab"; repository: s
   return { provider: "github", repository: "" };
 }
 
-function targetOf(selection: { provider: "github" | "gitlab"; repository: string }): UiTarget {
+function saveTarget(key: string, target: { provider: ProviderKind; repository: string }): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(target));
+  } catch {
+    // Storage full or unavailable.
+  }
+}
+
+function targetOf(selection: { provider: ProviderKind; repository: string }): UiTarget {
   // RPC inputs must be JSON values: keys with `undefined` are refused at the
   // wire boundary, so the absent side is omitted, never set to undefined.
   const repository = selection.repository.trim();
@@ -51,12 +75,37 @@ function targetOf(selection: { provider: "github" | "gitlab"; repository: string
   return selection.provider === "github" ? { github: repository } : { gitlab: repository };
 }
 
-function crArgs(cr: { provider: "github" | "gitlab"; repository: string }): UiTarget {
+function crArgs(cr: { provider: ProviderKind; repository: string }): UiTarget {
   return cr.provider === "github" ? { github: cr.repository } : { gitlab: cr.repository };
 }
 
-function ref(summary: { repository: string; provider: string; number: number }): string {
+function crRef(summary: { repository: string; provider: string; number: number }): string {
   return `${summary.repository}${summary.provider === "gitlab" ? "!" : "#"}${summary.number}`;
+}
+
+function shortRef(summary: { provider: string; number: number }): string {
+  return `${summary.provider === "gitlab" ? "!" : "#"}${summary.number}`;
+}
+
+function formatRelativeTime(iso: string | null | undefined): string {
+  if (iso == null || iso.length === 0) return "";
+  const time = Date.parse(iso);
+  if (!Number.isFinite(time)) return iso.slice(0, 10);
+  const diffSec = Math.round((Date.now() - time) / 1000);
+  if (diffSec < 60) return "just now";
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.round(diffHr / 24);
+  if (diffDay < 14) return `${diffDay}d ago`;
+  return new Date(time).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function safeHexColor(color: string | null | undefined): string | null {
+  if (color == null) return null;
+  const cleaned = color.trim().replace(/^#/, "");
+  return /^[0-9a-f]{6}$/i.test(cleaned) ? `#${cleaned}` : null;
 }
 
 /**
@@ -76,20 +125,109 @@ async function retryTransient<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
-function badge(text: string, tone: "ok" | "warn" | "bad" | "muted"): string {
-  const tones = {
-    ok: "border-emerald-500/40 text-emerald-600 dark:text-emerald-400",
-    warn: "border-amber-500/40 text-amber-600 dark:text-amber-400",
-    bad: "border-red-500/40 text-red-600 dark:text-red-400",
-    muted: "border-neutral-500/30 text-neutral-500",
-  } as const;
-  return `inline-block rounded border px-1.5 py-0.5 text-[10px] leading-none ${tones[tone]}`;
+function StatusBadge(props: {
+  children: string;
+  tone: BadgeTone;
+  icon?: string;
+  title?: string;
+}) {
+  const tones: Record<BadgeTone, string> = {
+    ok: "border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
+    merged: "border-purple-500/25 bg-purple-500/10 text-purple-600 dark:text-purple-400",
+    warn: "border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-400",
+    bad: "border-destructive/30 bg-destructive/10 text-destructive",
+    muted: "border-border bg-muted/70 text-muted-foreground",
+  };
+  return (
+    <span
+      title={props.title}
+      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium leading-none ${tones[props.tone]}`}
+    >
+      {props.icon != null && <Icon name={props.icon} className="size-3 shrink-0" aria-hidden />}
+      <span>{props.children}</span>
+    </span>
+  );
 }
 
-function ciBadge(state: UiSummary["checksState"]): string | null {
-  if (state == null || state === "none") return null;
-  const text = { passing: "ci ✓", pending: "ci …", failing: "ci ✗", none: "" }[state];
-  return badge(text, state === "passing" ? "ok" : state === "failing" ? "bad" : "warn");
+function StateIcon(props: { state: string; isDraft?: boolean; className?: string }) {
+  const size = props.className ?? "size-4";
+  if (props.state === "merged") {
+    return <Icon name="GitMerge" className={`${size} shrink-0 text-purple-600 dark:text-purple-400`} aria-hidden />;
+  }
+  if (props.state === "closed") {
+    return <Icon name="X" fallback="GitPullRequest" className={`${size} shrink-0 text-destructive`} aria-hidden />;
+  }
+  if (props.isDraft) {
+    return <Icon name="GitPullRequest" fallback="GitMerge" className={`${size} shrink-0 text-muted-foreground`} aria-hidden />;
+  }
+  return <Icon name="GitPullRequest" fallback="GitMerge" className={`${size} shrink-0 text-emerald-600 dark:text-emerald-400`} aria-hidden />;
+}
+
+function CiBadge(props: { state: UiSummary["checksState"] | string | null }) {
+  if (props.state == null || props.state === "none") return null;
+  if (props.state === "passing") {
+    return <StatusBadge tone="ok" icon="Check">CI passing</StatusBadge>;
+  }
+  if (props.state === "failing") {
+    return <StatusBadge tone="bad" icon="X">CI failing</StatusBadge>;
+  }
+  return <StatusBadge tone="warn" icon="Clock">CI pending</StatusBadge>;
+}
+
+function LabelChip(props: {
+  label: UiLabel;
+  onRemove?: () => void;
+  disabled?: boolean;
+}) {
+  const dot = safeHexColor(props.label.color);
+  const content = (
+    <>
+      {dot != null && (
+        <span
+          className="size-2 shrink-0 rounded-full"
+          style={{ backgroundColor: dot }}
+          aria-hidden
+        />
+      )}
+      <span className="truncate">{props.label.name}</span>
+      {props.onRemove != null && <Icon name="X" className="size-3 shrink-0 opacity-70" aria-hidden />}
+    </>
+  );
+
+  if (props.onRemove != null) {
+    return (
+      <button
+        type="button"
+        disabled={props.disabled}
+        title={`Remove label ${props.label.name}`}
+        aria-label={`Remove label ${props.label.name}`}
+        onClick={props.onRemove}
+        className="inline-flex max-w-44 items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[11px] font-medium leading-none text-foreground transition-colors hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+      >
+        {content}
+      </button>
+    );
+  }
+
+  return (
+    <span className="inline-flex max-w-40 items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[11px] font-medium leading-none text-muted-foreground">
+      {content}
+    </span>
+  );
+}
+
+function DiffStatCounts(props: { additions: number | null; deletions: number | null; className?: string }) {
+  if (props.additions == null && props.deletions == null) return null;
+  return (
+    <span className={`inline-flex items-center gap-1 font-mono text-[11px] tabular-nums ${props.className ?? ""}`}>
+      {props.additions != null && (
+        <span className="text-emerald-600 dark:text-emerald-400">+{props.additions}</span>
+      )}
+      {props.deletions != null && (
+        <span className="text-destructive">−{props.deletions}</span>
+      )}
+    </span>
+  );
 }
 
 export default definePluginApp((app) => {
@@ -149,7 +287,7 @@ export default definePluginApp((app) => {
 });
 
 interface Announce {
-  provider: "github" | "gitlab";
+  provider: ProviderKind;
   repository: string;
   number: number;
   ts: number;
@@ -187,14 +325,17 @@ function readAnnounce(payload: unknown): (Announce & { key: string }) | null {
 function AgentPrSegment(props: ExperimentalThreadContextSegmentProps) {
   const panel = useAppPanel();
   const [last, setLast] = useState<Announce | null>(null);
-  const open = (announce: Announce) => {
-    const ref = `${announce.repository}${announce.provider === "gitlab" ? "!" : "#"}${announce.number}`;
-    panel.openTab({
-      tab: { id: PANEL_ID, context: { kind: "thread" }, availability: "action" },
-      params: { provider: announce.provider, repository: announce.repository, number: announce.number } as unknown as JsonValue,
-      title: ref,
-    });
-  };
+  const open = useCallback(
+    (announce: Announce) => {
+      const label = crRef(announce);
+      panel.openTab({
+        tab: { id: PANEL_ID, context: { kind: "thread" }, availability: "action" },
+        params: { provider: announce.provider, repository: announce.repository, number: announce.number } as unknown as JsonValue,
+        title: label,
+      });
+    },
+    [panel],
+  );
   useRealtime("merge-requests-open", (payload) => {
     const announce = readAnnounce(payload);
     if (announce == null) return;
@@ -203,24 +344,26 @@ function AgentPrSegment(props: ExperimentalThreadContextSegmentProps) {
     lastHandledAnnounce = announce.key;
     open(announce);
   });
-  const label = last != null ? `${last.repository}${last.provider === "gitlab" ? "!" : "#"}${last.number}` : "MR";
+  const label = last != null ? shortRef(last) : "MRs";
+  const fullLabel = last != null ? crRef(last) : "Merge Requests";
   return (
     <button
       type="button"
-      className="max-w-40 truncate rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-600 hover:bg-neutral-200 dark:bg-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-700"
-      title={last != null ? `Open ${label} in the Merge Requests panel` : "Open the Merge Requests panel"}
+      className="inline-flex max-w-44 items-center gap-1 rounded-md border border-border/70 bg-muted/60 px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      title={last != null ? `Open ${fullLabel} in the Merge Requests panel` : "Open the Merge Requests panel"}
       onClick={() => {
         if (last != null) open(last);
         else panel.openTab({ tab: { id: PANEL_ID, context: { kind: "thread" }, availability: "action" }, title: "Merge Requests" });
       }}
     >
-      {label}
+      <Icon name="GitMerge" className="size-3 shrink-0 text-muted-foreground" aria-hidden />
+      <span className="truncate font-mono">{label}</span>
     </button>
   );
 }
 
 interface CrPreset {
-  provider: "github" | "gitlab";
+  provider: ProviderKind;
   repository: string;
   number: number | null;
 }
@@ -238,14 +381,17 @@ function MrToolCard(props: PluginTimelineRendererProps) {
 }
 
 interface CrCardData {
-  provider: "github" | "gitlab";
+  provider: ProviderKind;
   repository: string;
   number: number;
   title: string;
   url: string;
   state: string;
+  isDraft: boolean;
   checksState: string | null;
   reviewDecision: string;
+  additions: number | null;
+  deletions: number | null;
 }
 
 /** Tool rows carry `{ arguments, output }`; the output is our JSON summary. */
@@ -281,46 +427,60 @@ function readCard(payload: JsonValue | undefined): CrCardData | null {
     title: candidate.title,
     url: typeof candidate.url === "string" ? candidate.url : "",
     state: typeof candidate.state === "string" ? candidate.state : "open",
+    isDraft: candidate.isDraft === true,
     checksState: typeof candidate.checksState === "string" ? candidate.checksState : null,
     reviewDecision: typeof candidate.reviewDecision === "string" ? candidate.reviewDecision : "none",
+    additions: typeof candidate.additions === "number" ? candidate.additions : null,
+    deletions: typeof candidate.deletions === "number" ? candidate.deletions : null,
   };
 }
 
 function CrCard({ card }: { card: CrCardData }) {
   const panel = useAppPanel();
-  const ref = `${card.repository}${card.provider === "gitlab" ? "!" : "#"}${card.number}`;
+  const fullRef = crRef(card);
+  const stateTone: BadgeTone =
+    card.state === "merged" ? "merged" : card.state === "open" && !card.isDraft ? "ok" : "muted";
+  const stateLabel = card.state === "open" && card.isDraft ? "draft" : card.state;
   const open = () => {
     panel.openTab({
       tab: { id: PANEL_ID, context: { kind: "thread" }, availability: "action" },
       params: { provider: card.provider, repository: card.repository, number: card.number } as unknown as JsonValue,
-      title: ref,
+      title: fullRef,
     });
   };
   return (
-    <div className="flex items-center justify-between gap-2 rounded border border-neutral-300 bg-neutral-50 px-2 py-1.5 dark:border-neutral-700 dark:bg-neutral-900">
-      <div className="min-w-0">
-        <div className="flex items-center gap-1.5">
-          <span className="font-mono text-[10px] text-neutral-500">{ref}</span>
-          <span className="truncate text-xs font-medium">{card.title}</span>
+    <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border bg-card px-3 py-2 text-card-foreground shadow-2xs">
+      <div className="flex min-w-0 flex-1 items-start gap-2.5">
+        <div className="mt-0.5">
+          <StateIcon state={card.state} isDraft={card.isDraft} className="size-4" />
         </div>
-        <div className="text-[10px] text-neutral-400">
-          {card.state}
-          {card.checksState != null && card.checksState !== "none" ? ` · ci ${card.checksState}` : ""}
-          {card.reviewDecision !== "none" ? ` · ${card.reviewDecision.replace("-", " ")}` : ""}
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+            <span className="truncate text-xs font-semibold text-foreground">{card.title}</span>
+            <span className="font-mono text-[11px] text-muted-foreground">{fullRef}</span>
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+            <StatusBadge tone={stateTone}>{stateLabel}</StatusBadge>
+            <CiBadge state={card.checksState} />
+            {card.reviewDecision === "approved" && <StatusBadge tone="ok" icon="Check">Approved</StatusBadge>}
+            {card.reviewDecision === "changes-requested" && <StatusBadge tone="bad">Changes requested</StatusBadge>}
+            <DiffStatCounts additions={card.additions} deletions={card.deletions} />
+          </div>
         </div>
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
         {card.url.length > 0 && (
-          <a className="text-[10px] text-neutral-400 underline" href={card.url} target="_blank" rel="noreferrer">
-            host
-          </a>
+          <UrlLink
+            href={card.url}
+            className={`${BTN_GHOST} px-2 py-1 text-[11px]`}
+            title={`Open ${fullRef} on ${card.provider === "gitlab" ? "GitLab" : "GitHub"}`}
+          >
+            <Icon name="ExternalLink" className="size-3.5" aria-hidden />
+            <span>Open</span>
+          </UrlLink>
         )}
-        <button
-          type="button"
-          className="rounded bg-neutral-800 px-2 py-1 text-[10px] text-white dark:bg-neutral-200 dark:text-black"
-          onClick={open}
-        >
-          Open in panel
+        <button type="button" className={`${BTN_SECONDARY} px-2.5 py-1 text-[11px]`} onClick={open}>
+          <span>View in panel</span>
         </button>
       </div>
     </div>
@@ -339,15 +499,15 @@ function FollowAgent() {
     // tab and marks the announce handled; give it a beat to do so.
     setTimeout(() => {
       if (lastHandledAnnounce === key) return;
-      const ref = `${announce.repository}${announce.provider === "gitlab" ? "!" : "#"}${announce.number}`;
+      const label = crRef(announce);
       const opened = panel.openTab({
         tab: { id: PANEL_ID, context: { kind: "thread" }, availability: "action" },
         params: { provider: announce.provider, repository: announce.repository, number: announce.number } as unknown as JsonValue,
-        title: ref,
+        title: label,
       });
       if (opened) {
         lastHandledAnnounce = key;
-        toast(`Opened ${ref} in the panel`);
+        toast(`Opened ${label} in the panel`);
         return;
       }
       // Declined (no side panel here): the full panel page always exists.
@@ -355,7 +515,7 @@ function FollowAgent() {
         subPath: `open/${announce.provider}/${announce.repository}/${announce.number}`,
       });
       lastHandledAnnounce = key;
-      toast(`Opened ${ref} in the Merge Requests page`);
+      toast(`Opened ${label} in Merge Requests`);
     }, 400);
   });
   return null;
@@ -363,7 +523,7 @@ function FollowAgent() {
 
 /** The thread tab hands the panel the thread, so it can auto-detect the repo. */
 function PanelTab(props: { threadId: string; params: unknown }) {
-  const preset = readPreset(props.params);
+  const preset = useMemo(() => readPreset(props.params), [props.params]);
   return <Panel subPath="" threadId={props.threadId} preset={preset} />;
 }
 
@@ -409,37 +569,44 @@ function readRoutePreset(subPath: string | undefined): CrPreset | null {
 }
 
 function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?: string | null; preset?: CrPreset | null }) {
-  // The follow-the-agent fallback encodes the change request in the route.
-  const routePreset = readRoutePreset(subPath);
+  const pluginId = usePluginId();
+  const routePreset = useMemo(() => readRoutePreset(subPath), [subPath]);
   const effectivePreset = preset ?? routePreset;
   const rpc = useRpc<UiContract>();
+
   /** Thread tabs remember per thread; the sidebar page keeps one shared choice. */
-  const storeKey = threadId != null && threadId.length > 0 ? `${STORE_KEY}:${threadId}` : STORE_KEY;
+  const storeKey = threadId != null && threadId.length > 0 ? `${pluginId}:target:${threadId}` : `${pluginId}:target`;
   const [selection, setSelection] = useState(() => loadTarget(storeKey));
   const [repositoryDraft, setRepositoryDraft] = useState(selection.repository);
+  const [providerDraft, setProviderDraft] = useState<ProviderKind>(selection.provider);
   const [detected, setDetected] = useState(false);
   const [detecting, setDetecting] = useState(false);
-  const [state, setState] = useState<"open" | "closed" | "merged" | "all">("open");
+  const [state, setState] = useState<ListFilterState>("open");
+  const [filterText, setFilterText] = useState("");
   const [rows, setRows] = useState<UiSummary[] | null>(null);
+  const [loadingList, setLoadingList] = useState(false);
   const [auths, setAuths] = useState<UiAuth[] | null>(null);
   const [selected, setSelected] = useState<number | null>(null);
   const [detail, setDetail] = useState<UiDetail | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [loadingDiff, setLoadingDiff] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [wantDiff, setWantDiff] = useState(false);
-  /** One automatic diff fetch per change request; further ones are manual. */
-  const autoDiffKey = useRef<string | null>(null);
+  const detailRequestId = useRef(0);
 
   const loadList = useCallback(async () => {
     if (selection.repository.trim().length === 0) {
       setRows(null);
       return;
     }
+    setLoadingList(true);
     setError(null);
     try {
       const result = await retryTransient(() =>
         rpc.call("list", {
           ...targetOf(selection),
+          ...(threadId != null && threadId.length > 0 ? { threadId } : {}),
           state,
           limit: 30,
         }),
@@ -447,8 +614,10 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
       setRows(result.rows);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setLoadingList(false);
     }
-  }, [rpc, selection, state]);
+  }, [rpc, selection, state, threadId]);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -460,23 +629,37 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
 
   const loadDetail = useCallback(
     async (number: number, withDiff: boolean) => {
+      const reqId = ++detailRequestId.current;
       setError(null);
+      if (withDiff) setLoadingDiff(true);
+      else setLoadingDetail(true);
       try {
         const result = await retryTransient(() =>
           rpc.call("view", {
             ...targetOf(selection),
+            ...(threadId != null && threadId.length > 0 ? { threadId } : {}),
             number,
             withDiff,
             comments: 20,
           }),
         );
+        if (reqId !== detailRequestId.current) return;
         setDetail(result.detail);
+        if (result.detail === null) {
+          setError(`${selection.provider === "gitlab" ? "Merge" : "Pull"} request #${number} was not found.`);
+        }
       } catch (cause) {
-        setDetail(null);
+        if (reqId !== detailRequestId.current) return;
+        if (!withDiff) setDetail(null);
         setError(cause instanceof Error ? cause.message : String(cause));
+      } finally {
+        if (reqId === detailRequestId.current) {
+          setLoadingDetail(false);
+          setLoadingDiff(false);
+        }
       }
     },
-    [rpc, selection],
+    [rpc, selection, threadId],
   );
 
   useEffect(() => {
@@ -494,12 +677,10 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
     try {
       const { target } = await rpc.call("detect", { threadId });
       if (target != null && target.repository.length > 0) {
+        setProviderDraft(target.provider);
         setRepositoryDraft(target.repository);
         setSelection({ provider: target.provider, repository: target.repository });
-        localStorage.setItem(
-          storeKey,
-          JSON.stringify({ provider: target.provider, repository: target.repository }),
-        );
+        saveTarget(storeKey, { provider: target.provider, repository: target.repository });
         setDetected(true);
       }
     } catch {
@@ -509,23 +690,27 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
     }
   }, [rpc, threadId, storeKey]);
 
+  const presetKey =
+    effectivePreset != null
+      ? `${effectivePreset.provider}|${effectivePreset.repository}|${effectivePreset.number ?? ""}`
+      : "";
+
   useEffect(() => {
-    // A preset (an agent announcing a change request, via tab params or the
-    // panel route) wins: focus it.
     if (effectivePreset != null && effectivePreset.repository.length > 0) {
+      setProviderDraft(effectivePreset.provider);
       setRepositoryDraft(effectivePreset.repository);
       setSelection({ provider: effectivePreset.provider, repository: effectivePreset.repository });
-      localStorage.setItem(
-        storeKey,
-        JSON.stringify({ provider: effectivePreset.provider, repository: effectivePreset.repository }),
-      );
-      if (effectivePreset.number != null) setSelected(effectivePreset.number);
+      saveTarget(storeKey, { provider: effectivePreset.provider, repository: effectivePreset.repository });
+      if (effectivePreset.number != null) {
+        setDetail(null);
+        setWantDiff(false);
+        setSelected(effectivePreset.number);
+      }
       return;
     }
-    // Otherwise a thread tab detects from the thread's own checkout.
     if (threadId != null) void detectFromThread();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectivePreset, threadId]);
+  }, [presetKey, threadId]);
 
   useEffect(() => {
     if (selected != null) void loadDetail(selected, wantDiff);
@@ -533,12 +718,28 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
 
   const applyTarget = () => {
     const repository = repositoryDraft.trim().replace(/\.git$/, "");
-    const next = { provider: selection.provider, repository };
-    localStorage.setItem(storeKey, JSON.stringify(next));
+    const next = { provider: providerDraft, repository };
+    saveTarget(storeKey, next);
     setSelection(next);
     setSelected(null);
     setDetail(null);
+    setWantDiff(false);
     setDetected(false);
+  };
+
+  const openItem = (number: number) => {
+    setDetail(null);
+    setWantDiff(false);
+    setSelected(number);
+  };
+
+  const closeItem = () => {
+    detailRequestId.current += 1;
+    setSelected(null);
+    setDetail(null);
+    setWantDiff(false);
+    setLoadingDetail(false);
+    setLoadingDiff(false);
   };
 
   /** One mutation at a time; every action refreshes the open views. */
@@ -547,7 +748,7 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
     setError(null);
     try {
       const message = await work(rpc);
-      toast(message);
+      toast.success(message);
       if (selected != null) await loadDetail(selected, wantDiff);
       await loadList();
     } catch (cause) {
@@ -559,146 +760,363 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
     }
   };
 
+  const filteredRows = useMemo(() => {
+    if (rows == null) return null;
+    const q = filterText.trim().replace(/^[#!]+/, "").toLowerCase();
+    if (q.length === 0) return rows;
+    return rows.filter((row) => {
+      const haystack = [
+        String(row.number),
+        row.title,
+        row.headBranch,
+        row.baseBranch,
+        row.author ?? "",
+        ...row.labels.map((l) => l.name),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [rows, filterText]);
+
+  const activeToolAuth = useMemo(() => {
+    if (auths == null) return null;
+    const tool = selection.provider === "gitlab" ? "glab" : "gh";
+    return auths.find((entry) => entry.tool === tool) ?? null;
+  }, [auths, selection.provider]);
+
+  const targetDirty =
+    repositoryDraft.trim().replace(/\.git$/, "") !== selection.repository ||
+    providerDraft !== selection.provider;
 
   return (
-    <div className="flex h-full flex-col gap-3 overflow-y-auto p-4 text-sm">
+    <div className="flex h-full flex-col gap-3 overflow-y-auto p-3.5 text-sm text-foreground">
+      {/* Compact repository & toolbar header */}
       <header className="flex flex-col gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <select
             aria-label="Host provider"
-            className="rounded border border-neutral-300 bg-transparent px-1.5 py-1 text-xs dark:border-neutral-700"
-            value={selection.provider}
-            onChange={(event) =>
-              setSelection({ provider: event.target.value === "gitlab" ? "gitlab" : "github", repository: repositoryDraft })
-            }
+            className={`${INPUT_BASE} shrink-0 px-2`}
+            value={providerDraft}
+            onChange={(event) => {
+              const nextProvider: ProviderKind = event.target.value === "gitlab" ? "gitlab" : "github";
+              setProviderDraft(nextProvider);
+            }}
           >
             <option value="github">GitHub</option>
             <option value="gitlab">GitLab</option>
           </select>
           <input
             aria-label="Repository"
-            placeholder={selection.provider === "github" ? "owner/name" : "group/project"}
-            className="min-w-0 flex-1 rounded border border-neutral-300 bg-transparent px-2 py-1 text-xs dark:border-neutral-700"
+            placeholder={providerDraft === "github" ? "owner/name" : "group/project"}
+            className={`${INPUT_BASE} min-w-0 flex-1 font-mono`}
             value={repositoryDraft}
             onChange={(event) => setRepositoryDraft(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Enter") applyTarget();
             }}
           />
-          <button
-            type="button"
-            className="rounded bg-neutral-800 px-2 py-1 text-xs text-white dark:bg-neutral-200 dark:text-black"
-            onClick={applyTarget}
-          >
-            Load
-          </button>
-        </div>
-        {threadId != null && (
-          <div className="flex items-center justify-end gap-2">
-            {detected && <span className="text-[10px] text-neutral-400">from this thread's checkout</span>}
+          {targetDirty || selection.repository.length === 0 ? (
+            <button type="button" className={BTN_PRIMARY} onClick={applyTarget}>
+              Load
+            </button>
+          ) : (
             <button
               type="button"
-              className="text-[10px] text-neutral-400 underline disabled:opacity-50"
-              disabled={detecting}
-              onClick={() => void detectFromThread()}
+              className={`${BTN_SECONDARY} px-2`}
+              title="Refresh"
+              aria-label="Refresh"
+              disabled={loadingList || loadingDetail}
+              onClick={() => {
+                if (selected != null) void loadDetail(selected, wantDiff);
+                void loadList();
+              }}
             >
-              {detecting ? "detecting…" : "detect repository"}
+              <Icon
+                name="RefreshCw"
+                className={`size-3.5 ${loadingList || loadingDetail ? "animate-spin" : ""}`}
+                aria-hidden
+              />
             </button>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+          <div className="flex items-center gap-1.5">
+            {threadId != null && (
+              <>
+                {detected && (
+                  <span className="inline-flex items-center gap-1 text-muted-foreground">
+                    <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden />
+                    <span>Auto-detected</span>
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="text-muted-foreground underline decoration-border underline-offset-2 transition-colors hover:text-foreground disabled:opacity-50"
+                  disabled={detecting}
+                  onClick={() => void detectFromThread()}
+                >
+                  {detecting ? "Detecting…" : detected ? "Re-detect" : "Detect repo"}
+                </button>
+              </>
+            )}
+          </div>
+          {activeToolAuth != null && (
+            <span
+              className="inline-flex items-center gap-1 font-mono text-[10px]"
+              title={
+                activeToolAuth.installed
+                  ? activeToolAuth.hosts.length > 0
+                    ? activeToolAuth.hosts.map((h) => `${h.host}${h.account ? ` (${h.account})` : ""}`).join(", ")
+                    : `${activeToolAuth.tool} installed (not logged in)`
+                  : `${activeToolAuth.tool} CLI not found on host`
+              }
+            >
+              <span
+                className={`size-1.5 rounded-full ${
+                  activeToolAuth.installed && activeToolAuth.hosts.length > 0
+                    ? "bg-emerald-500"
+                    : activeToolAuth.installed
+                      ? "bg-amber-500"
+                      : "bg-destructive"
+                }`}
+                aria-hidden
+              />
+              <span>
+                {activeToolAuth.tool}{" "}
+                {activeToolAuth.installed
+                  ? activeToolAuth.hosts.length > 0
+                    ? "ready"
+                    : "unauthenticated"
+                  : "missing"}
+              </span>
+            </span>
+          )}
+        </div>
+
+        {/* Filter bar only when viewing the list */}
+        {selected == null && selection.repository.trim().length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="tablist"
+              aria-label="Filter by state"
+              className="inline-flex rounded-lg bg-muted p-0.5"
+            >
+              {(["open", "merged", "closed", "all"] as const).map((option) => {
+                const active = state === option;
+                return (
+                  <button
+                    key={option}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                      active
+                        ? "bg-background text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                    onClick={() => setState(option)}
+                  >
+                    {option}
+                  </button>
+                );
+              })}
+            </div>
+
+            {rows != null && rows.length > 3 && (
+              <div className="relative min-w-36 flex-1">
+                <Icon
+                  name="Search"
+                  className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+                  aria-hidden
+                />
+                <input
+                  aria-label="Filter list"
+                  placeholder="Filter by #number, title, branch…"
+                  className={`${INPUT_BASE} w-full py-1 pl-7`}
+                  value={filterText}
+                  onChange={(event) => setFilterText(event.target.value)}
+                />
+              </div>
+            )}
           </div>
         )}
-        <div className="flex items-center gap-1">
-          {(["open", "closed", "merged", "all"] as const).map((option) => (
-            <button
-              key={option}
-              type="button"
-              className={`rounded px-2 py-1 text-xs ${
-                state === option
-                  ? "bg-neutral-800 text-white dark:bg-neutral-200 dark:text-black"
-                  : "text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100"
-              }`}
-              onClick={() => setState(option)}
-            >
-              {option}
-            </button>
-          ))}
-          <span className="ml-auto text-[10px] text-neutral-400">
-            {auths
-              ? auths
-                  .map((auth) => `${auth.tool}: ${auth.installed ? "ready" : "missing"}`)
-                  .join(" · ")
-              : ""}
-          </span>
-        </div>
       </header>
 
       {error != null && (
-        <div className="rounded border border-red-500/40 bg-red-500/5 px-2 py-1.5 text-xs text-red-600 dark:text-red-400">
-          {error}
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          <Icon name="AlertCircle" className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+          <span className="min-w-0 flex-1 break-words">{error}</span>
         </div>
       )}
 
       {selection.repository.trim().length === 0 ? (
-        <p className="text-xs text-neutral-500">
-          Enter a repository above — GitHub as <code>owner/name</code>, GitLab as{" "}
-          <code>group/project</code>. The choice is remembered on this device.
-        </p>
-      ) : detail === null ? (
-        rows === null ? (
-          <p className="text-xs text-neutral-500">Loading…</p>
-        ) : rows.length === 0 ? (
-          <p className="text-xs text-neutral-500">Nothing matches.</p>
+        <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-muted/20 px-4 py-8 text-center">
+          <Icon name="GitMerge" className="size-6 text-muted-foreground" aria-hidden />
+          <p className="text-xs font-medium text-foreground">Choose a repository to browse</p>
+          <p className="max-w-xs text-xs text-muted-foreground">
+            Enter a GitHub repo as <code className="rounded bg-muted px-1 py-0.5 font-mono">owner/name</code> or a
+            GitLab project as <code className="rounded bg-muted px-1 py-0.5 font-mono">group/project</code>. Tip: type{" "}
+            <code className="rounded bg-muted px-1 py-0.5 font-mono">#</code> in chat to reference PRs/MRs inline.
+          </p>
+        </div>
+      ) : selected != null ? (
+        detail == null && loadingDetail ? (
+          <DetailSkeleton number={selected} provider={selection.provider} onBack={closeItem} />
+        ) : detail != null ? (
+          <DetailView
+            detail={detail}
+            busy={busy}
+            loadingDiff={loadingDiff}
+            onRequestDiff={() => setWantDiff(true)}
+            onBack={closeItem}
+            act={act}
+          />
         ) : (
-          <ul className="flex flex-col divide-y divide-neutral-200 dark:divide-neutral-800">
-            {rows.map((row) => (
-              <li key={row.number}>
-                <button
-                  type="button"
-                  className="w-full px-1 py-2 text-left hover:bg-neutral-100 dark:hover:bg-neutral-900"
-                  onClick={() => setSelected(row.number)}
-                >
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-mono text-xs text-neutral-500">{ref(row)}</span>
-                    <span className="text-xs font-medium">{row.title}</span>
-                    {row.isDraft && badge("draft", "muted")}
-                    {ciBadge(row.checksState)}
-                    {row.reviewDecision === "approved" && badge("approved", "ok")}
-                    {row.reviewDecision === "changes-requested" && badge("changes requested", "bad")}
-                    {row.reviewDecision === "review-required" && badge("review required", "warn")}
-                    {row.mergeability === "conflicting" && badge("conflicts", "bad")}
-                    {row.autoMerge === true && badge("auto-merge", "ok")}
+          <div className="flex flex-col items-start gap-2">
+            <button type="button" className={BTN_SECONDARY} onClick={closeItem}>
+              <Icon name="ArrowLeft" className="size-3.5" aria-hidden />
+              <span>Back to list</span>
+            </button>
+          </div>
+        )
+      ) : loadingList && rows == null ? (
+        <ListSkeleton />
+      ) : filteredRows == null || filteredRows.length === 0 ? (
+        <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-muted/20 px-4 py-8 text-center">
+          <Icon name="GitPullRequest" fallback="GitMerge" className="size-6 text-muted-foreground" aria-hidden />
+          <p className="text-xs font-medium text-foreground">
+            {filterText.trim().length > 0
+              ? "No matching change requests"
+              : `No ${state === "all" ? "" : `${state} `}${selection.provider === "gitlab" ? "merge requests" : "pull requests"}`}
+          </p>
+          <div className="flex items-center gap-2">
+            {filterText.trim().length > 0 ? (
+              <button type="button" className={BTN_SECONDARY} onClick={() => setFilterText("")}>
+                Clear filter
+              </button>
+            ) : (
+              state !== "all" && (
+                <button type="button" className={BTN_SECONDARY} onClick={() => setState("all")}>
+                  Show all states
+                </button>
+              )
+            )}
+          </div>
+        </div>
+      ) : (
+        <ul className="flex flex-col divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
+          {filteredRows.map((row) => (
+            <li key={row.number}>
+              <button
+                type="button"
+                className="flex w-full items-start gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-accent/50 focus-visible:bg-accent/60 focus-visible:outline-none"
+                onClick={() => openItem(row.number)}
+              >
+                <div className="mt-0.5">
+                  <StateIcon state={row.state} isDraft={row.isDraft} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <span className="mr-1.5 font-mono text-xs text-muted-foreground">{shortRef(row)}</span>
+                      <span className="text-xs font-medium text-foreground">{row.title}</span>
+                    </div>
+                    <DiffStatCounts additions={row.additions} deletions={row.deletions} className="shrink-0" />
+                  </div>
+
+                  <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                    {row.isDraft && <StatusBadge tone="muted">Draft</StatusBadge>}
+                    <CiBadge state={row.checksState} />
+                    {row.reviewDecision === "approved" && (
+                      <StatusBadge tone="ok" icon="Check">Approved</StatusBadge>
+                    )}
+                    {row.reviewDecision === "changes-requested" && (
+                      <StatusBadge tone="bad">Changes requested</StatusBadge>
+                    )}
+                    {row.reviewDecision === "review-required" && (
+                      <StatusBadge tone="warn">Review required</StatusBadge>
+                    )}
+                    {row.mergeability === "conflicting" && (
+                      <StatusBadge tone="bad" icon="AlertCircle">Conflicts</StatusBadge>
+                    )}
+                    {row.autoMerge === true && (
+                      <StatusBadge tone="ok">Auto-merge</StatusBadge>
+                    )}
                     {row.labels.map((label) => (
-                      <span key={label.name} className={badge(label.name, "muted")} />
+                      <LabelChip key={label.name} label={label} />
                     ))}
                   </div>
-                  <div className="mt-0.5 text-[10px] text-neutral-400">
-                    {row.headBranch} → {row.baseBranch} · {row.author ?? "unknown"}
+
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+                    <span className="max-w-52 truncate rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[10px]">
+                      {row.headBranch} → {row.baseBranch}
+                    </span>
+                    {row.author != null && <span>@{row.author}</span>}
+                    {row.updatedAt.length > 0 && (
+                      <span title={row.updatedAt}>{formatRelativeTime(row.updatedAt)}</span>
+                    )}
                   </div>
-                </button>
-              </li>
-            ))}
-          </ul>
-        )
-      ) : (
-        <DetailView
-          detail={detail}
-          busy={busy}
-          onRequestDiff={() => setWantDiff(true)}
-          onBack={() => {
-            setSelected(null);
-            setDetail(null);
-          }}
-          act={act}
-        />
+                </div>
+              </button>
+            </li>
+          ))}
+        </ul>
       )}
     </div>
   );
 }
 
+function ListSkeleton() {
+  return (
+    <div className="flex flex-col divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
+      {[0, 1, 2, 3].map((i) => (
+        <div key={i} className="flex items-start gap-2.5 px-3 py-3">
+          <div className="mt-0.5 size-4 animate-pulse rounded-full bg-muted" />
+          <div className="flex min-w-0 flex-1 flex-col gap-2">
+            <div className="h-3.5 w-3/4 animate-pulse rounded bg-muted" />
+            <div className="h-2.5 w-1/2 animate-pulse rounded bg-muted" />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function DetailSkeleton(props: { number: number; provider: ProviderKind; onBack: () => void }) {
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center gap-2">
+        <button type="button" className={BTN_SECONDARY} onClick={props.onBack}>
+          <Icon name="ArrowLeft" className="size-3.5" aria-hidden />
+          <span>List</span>
+        </button>
+        <span className="font-mono text-xs text-muted-foreground">
+          {props.provider === "gitlab" ? "!" : "#"}
+          {props.number}
+        </span>
+      </div>
+      <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-card p-3.5">
+        <div className="h-4 w-4/5 animate-pulse rounded bg-muted" />
+        <div className="flex gap-2">
+          <div className="h-5 w-16 animate-pulse rounded-full bg-muted" />
+          <div className="h-5 w-20 animate-pulse rounded-full bg-muted" />
+        </div>
+        <div className="h-3 w-2/3 animate-pulse rounded bg-muted" />
+      </div>
+      <div className="h-28 animate-pulse rounded-lg border border-border bg-card" />
+    </div>
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Detail view: T3-style — header with change stats, then Summary / Files /
-// Checks tabs. Files is the review surface: a change list with per-file
-// counts beside one file's native diff, stepped with previous/next.
+// Checks tabs. Files auto-loads the unified diff and pairs a per-file list
+// with BB's native diff viewer (unified or split) stepped with Prev / Next.
 // ---------------------------------------------------------------------------
 
 type DetailTab = "summary" | "files" | "checks";
@@ -706,6 +1124,7 @@ type DetailTab = "summary" | "files" | "checks";
 function DetailView(props: {
   detail: UiDetail;
   busy: boolean;
+  loadingDiff: boolean;
   onRequestDiff: () => void;
   onBack: () => void;
   act: (work: (rpc: Client) => Promise<string>) => Promise<void>;
@@ -720,242 +1139,327 @@ function DetailView(props: {
 
   const isGithub = detail.provider === "github";
   const isOpen = detail.state === "open";
+  const hostName = isGithub ? "GitHub" : "GitLab";
+
+  // Automatically fetch the diff the first time the user opens the Files tab.
+  useEffect(() => {
+    if (tab === "files" && detail.diff == null && !props.loadingDiff) {
+      props.onRequestDiff();
+    }
+  }, [tab, detail.diff, props.loadingDiff, props.onRequestDiff]);
+
+  const stateTone: BadgeTone =
+    detail.state === "merged" ? "merged" : detail.state === "open" && !detail.isDraft ? "ok" : "muted";
+  const stateLabel = detail.state === "open" && detail.isDraft ? "Draft" : detail.state.charAt(0).toUpperCase() + detail.state.slice(1);
 
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex items-center gap-2">
-        <button
-          type="button"
-          className="rounded border border-neutral-300 px-2 py-0.5 text-xs dark:border-neutral-700"
-          onClick={props.onBack}
-        >
-          ← List
-        </button>
-        <span className="font-mono text-xs text-neutral-500">{ref(detail)}</span>
-        <a className="ml-auto text-[10px] text-neutral-400 underline" href={detail.url} target="_blank" rel="noreferrer">
-          open on host ↗
-        </a>
+    <div className="flex flex-col gap-3">
+      {/* Top navigation bar */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <button type="button" className={`${BTN_SECONDARY} px-2 py-1`} onClick={props.onBack}>
+            <Icon name="ArrowLeft" className="size-3.5" aria-hidden />
+            <span>List</span>
+          </button>
+          <span className="truncate font-mono text-xs text-muted-foreground">{crRef(detail)}</span>
+        </div>
+        {detail.url.length > 0 && (
+          <UrlLink href={detail.url} className={`${BTN_GHOST} shrink-0 text-[11px]`}>
+            <span>Open on {hostName}</span>
+            <Icon name="ExternalLink" className="size-3" aria-hidden />
+          </UrlLink>
+        )}
       </div>
 
-      <div>
+      {/* Header card */}
+      <div className="flex flex-col gap-2 rounded-lg border border-border bg-card p-3">
+        <div className="flex items-start gap-2">
+          <div className="mt-0.5">
+            <StateIcon state={detail.state} isDraft={detail.isDraft} className="size-4" />
+          </div>
+          <h2 className="min-w-0 flex-1 text-sm font-semibold leading-snug text-foreground">
+            {detail.title}
+          </h2>
+        </div>
+
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-sm font-medium leading-snug">{detail.title}</span>
+          <StatusBadge tone={stateTone}>{stateLabel}</StatusBadge>
+          <CiBadge state={detail.checksState} />
+          {detail.reviewDecision === "approved" && (
+            <StatusBadge tone="ok" icon="Check">
+              {detail.approvedBy.length > 0 ? `Approved by ${detail.approvedBy.join(", ")}` : "Approved"}
+            </StatusBadge>
+          )}
+          {detail.reviewDecision === "changes-requested" && (
+            <StatusBadge tone="bad">Changes requested</StatusBadge>
+          )}
+          {detail.reviewDecision === "review-required" && (
+            <StatusBadge tone="warn">Review required</StatusBadge>
+          )}
+          {detail.mergeability === "conflicting" && (
+            <StatusBadge tone="bad" icon="AlertCircle">Conflicts</StatusBadge>
+          )}
+          {detail.autoMerge === true && <StatusBadge tone="ok">Auto-merge armed</StatusBadge>}
+          <DiffStatCounts additions={detail.additions} deletions={detail.deletions} />
+          {detail.changedFiles != null && (
+            <StatusBadge tone="muted">
+              {`${detail.changedFiles} ${detail.changedFiles === 1 ? "file" : "files"}`}
+            </StatusBadge>
+          )}
         </div>
-        <div className="mt-1 flex flex-wrap items-center gap-1.5">
-          {badge(detail.isDraft ? "draft" : detail.state, detail.state === "open" ? "ok" : "muted")}
-          {ciBadge(detail.checksState)}
-          {detail.reviewDecision === "approved" && badge(`✓ ${detail.approvedBy.join(", ")}`.trim(), "ok")}
-          {detail.reviewDecision === "changes-requested" && badge("changes requested", "bad")}
-          {detail.mergeability === "conflicting" && badge("conflicts", "bad")}
-          {detail.autoMerge === true && badge("auto-merge armed", "ok")}
-          <StatPill label="+" value={detail.additions} tone="add" />
-          <StatPill label="−" value={detail.deletions} tone="del" />
-          {detail.changedFiles != null && <span className={badge(`${detail.changedFiles} files`, "muted")} />}
-        </div>
-        <div className="mt-1 text-[10px] text-neutral-400">
-          {detail.headBranch} → {detail.baseBranch}
-          {detail.headSha != null ? ` · ${detail.headSha.slice(0, 10)}` : ""} · {detail.author ?? "unknown"}
+
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+          <span className="max-w-full truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground">
+            {detail.headBranch} → {detail.baseBranch}
+          </span>
+          {detail.headSha != null && (
+            <span className="font-mono text-[10px]" title={detail.headSha}>
+              {detail.headSha.slice(0, 8)}
+            </span>
+          )}
+          {detail.author != null && <span>@{detail.author}</span>}
+          {detail.mergedAt != null ? (
+            <span title={detail.mergedAt}>merged {formatRelativeTime(detail.mergedAt)}</span>
+          ) : (
+            detail.updatedAt.length > 0 && (
+              <span title={detail.updatedAt}>updated {formatRelativeTime(detail.updatedAt)}</span>
+            )
+          )}
         </div>
       </div>
 
-      <div className="flex items-center gap-1 border-b border-neutral-200 dark:border-neutral-800">
+      {/* Tabs */}
+      <div role="tablist" className="flex items-center gap-1 border-b border-border">
         {(
           [
-            ["summary", "Summary"],
-            ["files", `Files${detail.changedFiles != null ? ` ${detail.changedFiles}` : ""}`],
-            ["checks", `Checks${detail.checks.length > 0 ? ` ${detail.checks.length}` : ""}`],
+            ["summary", "Summary", detail.comments.length > 0 ? detail.comments.length : null],
+            ["files", "Files", detail.changedFiles],
+            ["checks", "Checks", detail.checks.length > 0 ? detail.checks.length : null],
           ] as const
-        ).map(([key, label]) => (
-          <button
-            key={key}
-            type="button"
-            className={`px-2 py-1 text-xs ${
-              tab === key
-                ? "border-b-2 border-neutral-800 font-medium dark:border-neutral-200"
-                : "text-neutral-500"
-            }`}
-            onClick={() => setTab(key)}
-          >
-            {label}
-          </button>
-        ))}
+        ).map(([key, label, count]) => {
+          const active = tab === key;
+          return (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                active
+                  ? "border-primary text-foreground"
+                  : "border-transparent text-muted-foreground hover:text-foreground"
+              }`}
+              onClick={() => setTab(key)}
+            >
+              <span>{label}</span>
+              {count != null && (
+                <span className="rounded-full bg-muted px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
+                  {count}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
+      {/* Tab panel content */}
       <div className="flex flex-col gap-2">
-        {tab === "summary" && (
-          <SummaryTab detail={detail} busy={props.busy} act={act} />
-        )}
+        {tab === "summary" && <SummaryTab detail={detail} />}
         {tab === "files" && (
-          <FilesTab detail={detail} onRequestDiff={props.onRequestDiff} />
+          <FilesTab
+            detail={detail}
+            loadingDiff={props.loadingDiff}
+            onRequestDiff={props.onRequestDiff}
+          />
         )}
         {tab === "checks" && <ChecksTab detail={detail} />}
       </div>
 
-      {/* Review composer and merge controls travel with every tab, like T3's
-          action bar: the change is one click away from any view. */}
-      {isOpen && (
-        <section className="flex flex-col gap-1 border-t border-neutral-200 pt-2 dark:border-neutral-800">
-          <textarea
-            aria-label="Review note"
-            rows={2}
-            placeholder="Comment, approval note, or what needs changing…"
-            className="rounded border border-neutral-300 bg-transparent px-2 py-1 text-xs dark:border-neutral-700"
-            value={commentDraft}
-            onChange={(event) => setCommentDraft(event.target.value)}
-          />
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              className="rounded border border-neutral-300 px-2 py-1 text-xs disabled:opacity-50 dark:border-neutral-700"
-              disabled={props.busy || commentDraft.trim().length === 0}
-              onClick={() =>
-                void act(async (rpc) => {
-                  await rpc.call("comment", { ...crArgs(detail), number: detail.number, body: commentDraft.trim() });
-                  setCommentDraft("");
-                  return "Comment posted.";
-                })
-              }
-            >
-              Comment
-            </button>
-            <button
-              type="button"
-              className="rounded border border-emerald-500/50 px-2 py-1 text-xs text-emerald-600 disabled:opacity-50 dark:text-emerald-400"
-              disabled={props.busy}
-              title={isGithub ? "Approve with an optional note" : "Approve (a note is posted as a comment)"}
-              onClick={() =>
-                void act(async (rpc) => {
-                  const note = commentDraft.trim();
-                  await rpc.call("review", {
-                    ...crArgs(detail),
-                    number: detail.number,
-                    verdict: "approve",
-                    ...(note.length > 0 ? { body: note } : {}),
-                  });
-                  setCommentDraft("");
-                  return "Approval submitted.";
-                })
-              }
-            >
-              Approve
-            </button>
-            <button
-              type="button"
-              className="rounded border border-red-500/50 px-2 py-1 text-xs text-red-600 disabled:opacity-50 dark:text-red-400"
-              disabled={props.busy || commentDraft.trim().length === 0}
-              title="Request changes; needs text"
-              onClick={() =>
-                void act(async (rpc) => {
-                  await rpc.call("review", {
-                    ...crArgs(detail),
-                    number: detail.number,
-                    verdict: "request-changes",
-                    body: commentDraft.trim(),
-                  });
-                  setCommentDraft("");
-                  return "Changes requested.";
-                })
-              }
-            >
-              Request changes
-            </button>
-            <span className="mx-1 h-4 w-px bg-neutral-300 dark:bg-neutral-700" />
+      {/* Review composer and merge controls */}
+      {isOpen ? (
+        <section className="flex flex-col gap-2.5 border-t border-border pt-3">
+          {/* Review note & review verdicts */}
+          <div className="flex flex-col gap-2">
+            <textarea
+              aria-label="Review note"
+              rows={2}
+              placeholder="Write a comment, approval note, or requested changes…"
+              className={`${INPUT_BASE} resize-y`}
+              value={commentDraft}
+              onChange={(event) => setCommentDraft(event.target.value)}
+            />
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                className={BTN_SECONDARY}
+                disabled={props.busy || commentDraft.trim().length === 0}
+                onClick={() =>
+                  void act(async (rpc) => {
+                    await rpc.call("comment", { ...crArgs(detail), number: detail.number, body: commentDraft.trim() });
+                    setCommentDraft("");
+                    return "Comment posted.";
+                  })
+                }
+              >
+                Comment
+              </button>
+              <button
+                type="button"
+                className={BTN_OK}
+                disabled={props.busy}
+                title={isGithub ? "Approve with an optional note" : "Approve (a note is posted as a comment)"}
+                onClick={() =>
+                  void act(async (rpc) => {
+                    const note = commentDraft.trim();
+                    await rpc.call("review", {
+                      ...crArgs(detail),
+                      number: detail.number,
+                      verdict: "approve",
+                      ...(note.length > 0 ? { body: note } : {}),
+                    });
+                    setCommentDraft("");
+                    return "Approval submitted.";
+                  })
+                }
+              >
+                <Icon name="Check" className="size-3.5" aria-hidden />
+                <span>Approve</span>
+              </button>
+              <button
+                type="button"
+                className={BTN_DANGER}
+                disabled={props.busy || commentDraft.trim().length === 0}
+                title="Request changes (requires a note)"
+                onClick={() =>
+                  void act(async (rpc) => {
+                    await rpc.call("review", {
+                      ...crArgs(detail),
+                      number: detail.number,
+                      verdict: "request-changes",
+                      body: commentDraft.trim(),
+                    });
+                    setCommentDraft("");
+                    return "Changes requested.";
+                  })
+                }
+              >
+                Request changes
+              </button>
+            </div>
+          </div>
+
+          {/* Merge & lifecycle card */}
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/35 p-2.5">
             <select
               aria-label="Merge method"
-              className="rounded border border-neutral-300 bg-transparent px-1 py-1 text-xs dark:border-neutral-700"
+              className={`${INPUT_BASE} px-2 py-1`}
               value={mergeMethod}
               onChange={(event) => setMergeMethod(event.target.value as typeof mergeMethod)}
             >
-              <option value="merge">merge</option>
-              <option value="squash">squash</option>
-              {isGithub && <option value="rebase">rebase</option>}
+              <option value="merge">Merge commit</option>
+              <option value="squash">Squash</option>
+              {isGithub && <option value="rebase">Rebase</option>}
             </select>
-            <label className="flex items-center gap-1 text-[10px]">
-              <input type="checkbox" checked={autoMerge} onChange={(event) => setAutoMerge(event.target.checked)} />
-              auto
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+              <input
+                type="checkbox"
+                className="accent-primary"
+                checked={autoMerge}
+                onChange={(event) => setAutoMerge(event.target.checked)}
+              />
+              <span>Auto-merge</span>
             </label>
-            <label className="flex items-center gap-1 text-[10px]">
-              <input type="checkbox" checked={deleteBranch} onChange={(event) => setDeleteBranch(event.target.checked)} />
-              del branch
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+              <input
+                type="checkbox"
+                className="accent-primary"
+                checked={deleteBranch}
+                onChange={(event) => setDeleteBranch(event.target.checked)}
+              />
+              <span>Delete branch</span>
             </label>
-            <button
-              type="button"
-              className="rounded bg-neutral-800 px-2 py-1 text-xs text-white disabled:opacity-50 dark:bg-neutral-200 dark:text-black"
-              disabled={props.busy}
-              title={
-                detail.headSha != null
-                  ? `Merges only if the head is still ${detail.headSha.slice(0, 10)}`
-                  : "Merges without a head guard (none reported)"
-              }
-              onClick={() =>
-                void act(async (rpc) => {
-                  const summary = await rpc.call("merge", {
-                    ...crArgs(detail),
-                    number: detail.number,
-                    method: mergeMethod,
-                    auto: autoMerge,
-                    disableAuto: false,
-                    deleteBranch,
-                    ...(detail.headSha != null ? { expectedHeadSha: detail.headSha } : {}),
-                  });
-                  return summary.summary.state === "merged" ? "Merged." : "Auto-merge armed.";
-                })
-              }
-            >
-              {autoMerge ? "Auto-merge" : "Merge"}
-            </button>
-            <button
-              type="button"
-              className="rounded border border-neutral-300 px-2 py-1 text-xs disabled:opacity-50 dark:border-neutral-700"
-              disabled={props.busy}
-              onClick={() =>
-                void act(async (rpc) => {
-                  await rpc.call("setState", { ...crArgs(detail), number: detail.number, action: "close" });
-                  return "Closed.";
-                })
-              }
-            >
-              Close
-            </button>
-            {!detail.isDraft ? (
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                className="rounded border border-neutral-300 px-2 py-1 text-xs disabled:opacity-50 dark:border-neutral-700"
+                className={BTN_PRIMARY}
                 disabled={props.busy}
+                title={
+                  detail.headSha != null
+                    ? `Merges only if the head is still ${detail.headSha.slice(0, 10)}`
+                    : "Merges without a head guard (none reported)"
+                }
                 onClick={() =>
                   void act(async (rpc) => {
-                    await rpc.call("setState", { ...crArgs(detail), number: detail.number, action: "draft" });
-                    return "Marked as draft.";
+                    const summary = await rpc.call("merge", {
+                      ...crArgs(detail),
+                      number: detail.number,
+                      method: mergeMethod,
+                      auto: autoMerge,
+                      disableAuto: false,
+                      deleteBranch,
+                      ...(detail.headSha != null ? { expectedHeadSha: detail.headSha } : {}),
+                    });
+                    return summary.summary.state === "merged" ? "Merged." : "Auto-merge armed.";
                   })
                 }
               >
-                Draft
+                <Icon name="GitMerge" className="size-3.5" aria-hidden />
+                <span>{autoMerge ? "Auto-merge" : "Merge"}</span>
               </button>
-            ) : (
+              {!detail.isDraft ? (
+                <button
+                  type="button"
+                  className={BTN_SECONDARY}
+                  disabled={props.busy}
+                  onClick={() =>
+                    void act(async (rpc) => {
+                      await rpc.call("setState", { ...crArgs(detail), number: detail.number, action: "draft" });
+                      return "Marked as draft.";
+                    })
+                  }
+                >
+                  Draft
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={BTN_SECONDARY}
+                  disabled={props.busy}
+                  onClick={() =>
+                    void act(async (rpc) => {
+                      await rpc.call("setState", { ...crArgs(detail), number: detail.number, action: "ready" });
+                      return "Marked ready.";
+                    })
+                  }
+                >
+                  Ready
+                </button>
+              )}
               <button
                 type="button"
-                className="rounded border border-neutral-300 px-2 py-1 text-xs disabled:opacity-50 dark:border-neutral-700"
+                className={BTN_GHOST}
                 disabled={props.busy}
                 onClick={() =>
                   void act(async (rpc) => {
-                    await rpc.call("setState", { ...crArgs(detail), number: detail.number, action: "ready" });
-                    return "Marked ready.";
+                    await rpc.call("setState", { ...crArgs(detail), number: detail.number, action: "close" });
+                    return "Closed.";
                   })
                 }
               >
-                Ready
+                Close
               </button>
-            )}
+            </div>
           </div>
+
+          {/* Labels */}
           <div className="flex flex-wrap items-center gap-1.5">
+            <Icon name="Tag" className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
             {detail.labels.map((label) => (
-              <button
+              <LabelChip
                 key={label.name}
-                type="button"
-                className={badge(`✕ ${label.name}`, "muted")}
-                title={`Remove label ${label.name}`}
+                label={label}
                 disabled={props.busy}
-                onClick={() =>
+                onRemove={() =>
                   void act(async (rpc) => {
                     await rpc.call("setLabels", {
                       ...crArgs(detail),
@@ -970,8 +1474,8 @@ function DetailView(props: {
             ))}
             <input
               aria-label="Labels to add, comma separated"
-              placeholder="add labels…"
-              className="w-32 rounded border border-neutral-300 bg-transparent px-1.5 py-0.5 text-[10px] dark:border-neutral-700"
+              placeholder="+ add labels (Enter)…"
+              className={`${INPUT_BASE} w-40 px-2 py-0.5 text-[11px]`}
               value={labelDraft}
               onChange={(event) => setLabelDraft(event.target.value)}
               onKeyDown={(event) => {
@@ -990,76 +1494,97 @@ function DetailView(props: {
             />
           </div>
         </section>
-      )}
-
-      {detail.state !== "open" && (
-        <button
-          type="button"
-          className="self-start rounded border border-neutral-300 px-2 py-1 text-xs disabled:opacity-50 dark:border-neutral-700"
-          disabled={props.busy}
-          onClick={() =>
-            void act(async (rpc) => {
-              await rpc.call("setState", { ...crArgs(detail), number: detail.number, action: "reopen" });
-              return "Reopened.";
-            })
-          }
-        >
-          Reopen
-        </button>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+          {detail.labels.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {detail.labels.map((label) => (
+                <LabelChip key={label.name} label={label} />
+              ))}
+            </div>
+          )}
+          {detail.state === "closed" && (
+            <button
+              type="button"
+              className={BTN_SECONDARY}
+              disabled={props.busy}
+              onClick={() =>
+                void act(async (rpc) => {
+                  await rpc.call("setState", { ...crArgs(detail), number: detail.number, action: "reopen" });
+                  return "Reopened.";
+                })
+              }
+            >
+              Reopen
+            </button>
+          )}
+        </div>
       )}
     </div>
   );
 }
 
-function StatPill(props: { label: string; value: number | null; tone: "add" | "del" }) {
-  if (props.value == null) return null;
-  const tones = {
-    add: "text-emerald-600 dark:text-emerald-400",
-    del: "text-red-600 dark:text-red-400",
-  } as const;
-  return (
-    <span className={`font-mono text-[10px] ${tones[props.tone]}`}>
-      {props.label}
-      {props.value}
-    </span>
-  );
-}
-
-function SummaryTab(props: { detail: UiDetail; busy: boolean; act: (work: (rpc: Client) => Promise<string>) => Promise<void> }) {
+function SummaryTab(props: { detail: UiDetail }) {
   const { detail } = props;
   return (
-    <div className="flex flex-col gap-3 pb-2 text-xs">
-      {detail.body.length > 0 && (
-        <div className="rounded border border-neutral-200 p-2 dark:border-neutral-800">
+    <div className="flex flex-col gap-3 pb-1 text-xs">
+      {detail.body.trim().length > 0 ? (
+        <div className="rounded-lg border border-border bg-card p-3">
           <Markdown content={detail.body} />
         </div>
+      ) : (
+        <p className="rounded-lg border border-dashed border-border px-3 py-2.5 text-xs text-muted-foreground">
+          No description provided.
+        </p>
       )}
+
       {(detail.reviewers.length > 0 || detail.assignees.length > 0) && (
-        <div className="text-[11px] text-neutral-500">
-          {detail.reviewers.length > 0 && <div>Reviewers: {detail.reviewers.join(", ")}</div>}
-          {detail.assignees.length > 0 && <div>Assignees: {detail.assignees.join(", ")}</div>}
+        <div className="flex flex-wrap gap-x-4 gap-y-1.5 rounded-lg border border-border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">
+          {detail.reviewers.length > 0 && (
+            <div>
+              <span className="font-medium text-foreground">Reviewers:</span>{" "}
+              {detail.reviewers.map((r) => `@${r}`).join(", ")}
+            </div>
+          )}
+          {detail.assignees.length > 0 && (
+            <div>
+              <span className="font-medium text-foreground">Assignees:</span>{" "}
+              {detail.assignees.map((a) => `@${a}`).join(", ")}
+            </div>
+          )}
         </div>
       )}
-      <section>
-        <h3 className="text-[10px] font-semibold uppercase tracking-wide text-neutral-400">
-          Comments {detail.commentsTruncated ? "(first 20)" : ""}
-        </h3>
-        <ul className="mt-1 flex flex-col gap-2">
-          {detail.comments.length === 0 && <li className="text-neutral-400">None.</li>}
-          {detail.comments.map((comment, index) => (
-            <li key={`${comment.createdAt}:${index}`} className="rounded border border-neutral-200 p-1.5 dark:border-neutral-800">
-              <div className="text-[10px] text-neutral-400">
-                {comment.author ?? "unknown"} · {comment.createdAt.slice(0, 10)}
-              </div>
-              <div className="mt-0.5 whitespace-pre-wrap">{comment.body}</div>
-            </li>
-          ))}
-        </ul>
+
+      <section className="flex flex-col gap-2">
+        <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+          <Icon name="MessageSquare" className="size-3.5" aria-hidden />
+          <span>Comments {detail.commentsTruncated ? "(latest 20)" : detail.comments.length > 0 ? `(${detail.comments.length})` : ""}</span>
+        </div>
+        {detail.comments.length === 0 ? (
+          <p className="text-xs text-muted-foreground">No comments yet.</p>
+        ) : (
+          <ul className="flex flex-col gap-2">
+            {detail.comments.map((comment, index) => (
+              <li
+                key={`${comment.createdAt}:${index}`}
+                className="rounded-lg border border-border bg-card p-2.5"
+              >
+                <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                  <span className="font-medium text-foreground">@{comment.author ?? "unknown"}</span>
+                  <span title={comment.createdAt}>{formatRelativeTime(comment.createdAt)}</span>
+                </div>
+                <Markdown content={comment.body} />
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
+
       {detail.pipelineUrl != null && (
-        <a className="self-start text-[10px] text-neutral-400 underline" href={detail.pipelineUrl} target="_blank" rel="noreferrer">
-          pipeline ↗
-        </a>
+        <UrlLink href={detail.pipelineUrl} className={`${BTN_GHOST} self-start text-[11px]`}>
+          <span>View pipeline</span>
+          <Icon name="ExternalLink" className="size-3" aria-hidden />
+        </UrlLink>
       )}
     </div>
   );
@@ -1068,41 +1593,76 @@ function SummaryTab(props: { detail: UiDetail; busy: boolean; act: (work: (rpc: 
 function ChecksTab(props: { detail: UiDetail }) {
   const { detail } = props;
   if (detail.checks.length === 0 && detail.pipelineUrl == null) {
-    return <p className="p-2 text-xs text-neutral-500">No CI reported for this change.</p>;
+    return (
+      <div className="flex flex-col items-center gap-1.5 rounded-lg border border-dashed border-border bg-muted/20 px-4 py-6 text-center">
+        <Icon name="Clock" className="size-5 text-muted-foreground" aria-hidden />
+        <p className="text-xs text-muted-foreground">No CI checks reported for this change.</p>
+      </div>
+    );
   }
+  const passing = detail.checks.filter((c) => c.state === "success").length;
+  const failing = detail.checks.filter((c) => c.state === "failure").length;
+  const pending = detail.checks.filter((c) => c.state === "pending").length;
+
   return (
-    <ul className="flex flex-col gap-0.5 pb-2 text-[11px]">
-      {detail.checks.map((check) => (
-        <li key={`${check.name}:${check.url ?? ""}`} className="flex items-center gap-1.5 rounded px-1 py-0.5 hover:bg-neutral-100 dark:hover:bg-neutral-900">
-          <span
-            className={
-              check.state === "success"
-                ? "text-emerald-600 dark:text-emerald-400"
-                : check.state === "failure"
-                  ? "text-red-600 dark:text-red-400"
-                  : "text-amber-600 dark:text-amber-400"
-            }
-          >
-            {check.state === "success" ? "✓" : check.state === "failure" ? "✗" : check.state === "pending" ? "…" : "·"}
-          </span>
-          {check.url != null ? (
-            <a className="min-w-0 flex-1 truncate underline" href={check.url} target="_blank" rel="noreferrer">
-              {check.name}
-            </a>
-          ) : (
-            <span className="min-w-0 flex-1 truncate">{check.name}</span>
-          )}
-        </li>
-      ))}
-      {detail.checks.length === 0 && detail.pipelineUrl != null && (
-        <li className="text-neutral-400">
-          Per-job checks not reported —{" "}
-          <a className="underline" href={detail.pipelineUrl} target="_blank" rel="noreferrer">
-            pipeline ↗
-          </a>
-        </li>
+    <div className="flex flex-col gap-2 pb-1">
+      {detail.checks.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {passing > 0 && <StatusBadge tone="ok" icon="Check">{`${passing} passing`}</StatusBadge>}
+          {failing > 0 && <StatusBadge tone="bad" icon="X">{`${failing} failing`}</StatusBadge>}
+          {pending > 0 && <StatusBadge tone="warn" icon="Clock">{`${pending} pending`}</StatusBadge>}
+        </div>
       )}
-    </ul>
+
+      <ul className="flex flex-col divide-y divide-border overflow-hidden rounded-lg border border-border bg-card text-xs">
+        {detail.checks.map((check) => {
+          const iconName =
+            check.state === "success"
+              ? "Check"
+              : check.state === "failure"
+                ? "X"
+                : check.state === "pending"
+                  ? "Clock"
+                  : "Minus";
+          const iconTone =
+            check.state === "success"
+              ? "text-emerald-600 dark:text-emerald-400"
+              : check.state === "failure"
+                ? "text-destructive"
+                : check.state === "pending"
+                  ? "text-amber-600 dark:text-amber-400"
+                  : "text-muted-foreground";
+          return (
+            <li
+              key={`${check.name}:${check.url ?? ""}`}
+              className="flex items-center gap-2 px-3 py-2 transition-colors hover:bg-accent/40"
+            >
+              <Icon name={iconName} className={`size-3.5 shrink-0 ${iconTone}`} aria-hidden />
+              {check.url != null ? (
+                <UrlLink
+                  href={check.url}
+                  className="min-w-0 flex-1 truncate text-foreground underline decoration-border underline-offset-2 hover:decoration-foreground"
+                >
+                  {check.name}
+                </UrlLink>
+              ) : (
+                <span className="min-w-0 flex-1 truncate text-foreground">{check.name}</span>
+              )}
+              <span className="shrink-0 text-[11px] capitalize text-muted-foreground">{check.state}</span>
+            </li>
+          );
+        })}
+        {detail.checks.length === 0 && detail.pipelineUrl != null && (
+          <li className="flex items-center justify-between gap-2 px-3 py-2.5 text-muted-foreground">
+            <span>Per-job checks not reported</span>
+            <UrlLink href={detail.pipelineUrl} className={`${BTN_GHOST} text-[11px]`}>
+              <span>Open pipeline</span>
+              <Icon name="ExternalLink" className="size-3" aria-hidden />
+            </UrlLink>
+          </li>
+        )}
+      </ul>
+    </div>
   );
 }
 
@@ -1186,20 +1746,32 @@ function splitPath(path: string): { base: string; dir: string } {
   return { base: path.slice(cut + 1), dir: path.slice(0, cut + 1) };
 }
 
-function changeMark(change: DiffFile["change"]): string {
+function changeMark(change: DiffFile["change"]): { letter: string; className: string } {
   switch (change) {
     case "added":
-      return "A";
+      return {
+        letter: "A",
+        className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
+      };
     case "deleted":
-      return "D";
+      return {
+        letter: "D",
+        className: "border-destructive/30 bg-destructive/10 text-destructive",
+      };
     case "renamed":
-      return "R";
+      return {
+        letter: "R",
+        className: "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400",
+      };
     default:
-      return "M";
+      return {
+        letter: "M",
+        className: "border-border bg-muted text-muted-foreground",
+      };
   }
 }
 
-function FilesTab(props: { detail: UiDetail; onRequestDiff: () => void }) {
+function FilesTab(props: { detail: UiDetail; loadingDiff: boolean; onRequestDiff: () => void }) {
   const { detail } = props;
   const files = useMemo(
     () => (detail.diff != null && detail.diff.length > 0 ? splitUnifiedDiff(detail.diff) : []),
@@ -1207,53 +1779,68 @@ function FilesTab(props: { detail: UiDetail; onRequestDiff: () => void }) {
   );
   /** -1 shows the change list; any other value shows that one file's diff. */
   const [index, setIndex] = useState(-1);
+  const [diffView, setDiffView] = useState<DiffViewMode>("unified");
+
+  useEffect(() => {
+    setIndex(-1);
+  }, [detail.number, detail.repository]);
 
   if (detail.diff == null) {
+    if (props.loadingDiff) {
+      return (
+        <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-card p-3">
+          {[0, 1, 2, 3].map((i) => (
+            <div key={i} className="flex items-center justify-between gap-2 py-1">
+              <div className="h-3.5 w-2/3 animate-pulse rounded bg-muted" />
+              <div className="h-3 w-12 animate-pulse rounded bg-muted" />
+            </div>
+          ))}
+        </div>
+      );
+    }
     return (
-      <div className="flex flex-col items-center gap-2 p-4">
-        <p className="text-xs text-neutral-500">The diff is not loaded yet.</p>
-        <button
-          type="button"
-          className="rounded border border-neutral-300 px-2 py-1 text-xs dark:border-neutral-700"
-          onClick={props.onRequestDiff}
-        >
+      <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-border bg-muted/20 p-6 text-center">
+        <Icon name="FileDiff" className="size-5 text-muted-foreground" aria-hidden />
+        <p className="text-xs text-muted-foreground">Diff not loaded yet.</p>
+        <button type="button" className={BTN_SECONDARY} onClick={props.onRequestDiff}>
           Load diff
         </button>
       </div>
     );
   }
+
   if (files.length === 0) {
-    return <p className="p-2 text-xs text-neutral-500">No file changes reported.</p>;
+    return (
+      <div className="flex flex-col items-center gap-1.5 rounded-lg border border-dashed border-border bg-muted/20 p-6 text-center">
+        <Icon name="FileDiff" className="size-5 text-muted-foreground" aria-hidden />
+        <p className="text-xs text-muted-foreground">No file changes reported.</p>
+      </div>
+    );
   }
+
   if (index < 0) {
     return (
-      <ul className="flex max-h-[55vh] flex-col overflow-y-auto pb-2 text-xs">
+      <ul className="flex max-h-[55vh] flex-col divide-y divide-border overflow-y-auto rounded-lg border border-border bg-card text-xs">
         {files.map((file, i) => {
           const { base, dir } = splitPath(file.path);
+          const mark = changeMark(file.change);
           return (
             <li key={`${file.path}:${i}`}>
               <button
                 type="button"
-                className="flex w-full items-center gap-2 rounded px-1 py-1 text-left hover:bg-neutral-100 dark:hover:bg-neutral-900"
+                className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-accent/50 focus-visible:bg-accent/60 focus-visible:outline-none"
                 onClick={() => setIndex(i)}
               >
                 <span
-                  className={`shrink-0 font-mono text-[10px] ${
-                    file.change === "added"
-                      ? "text-emerald-600 dark:text-emerald-400"
-                      : file.change === "deleted"
-                        ? "text-red-600 dark:text-red-400"
-                        : "text-neutral-400"
-                  }`}
+                  className={`inline-flex size-4 shrink-0 items-center justify-center rounded border font-mono text-[10px] font-semibold ${mark.className}`}
                 >
-                  {changeMark(file.change)}
+                  {mark.letter}
                 </span>
                 <span className="min-w-0 flex-1 truncate">
-                  <span className="font-medium">{base}</span>
-                  {dir.length > 0 && <span className="text-neutral-400"> {dir}</span>}
+                  <span className="font-medium text-foreground">{base}</span>
+                  {dir.length > 0 && <span className="ml-1.5 text-muted-foreground">{dir}</span>}
                 </span>
-                <span className="shrink-0 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">+{file.additions}</span>
-                <span className="shrink-0 font-mono text-[10px] text-red-600 dark:text-red-400">−{file.deletions}</span>
+                <DiffStatCounts additions={file.additions} deletions={file.deletions} className="shrink-0" />
               </button>
             </li>
           );
@@ -1261,46 +1848,74 @@ function FilesTab(props: { detail: UiDetail; onRequestDiff: () => void }) {
       </ul>
     );
   }
+
   const safeIndex = Math.min(index, files.length - 1);
   const file = files[safeIndex];
   if (file == null) return null;
+
   return (
-    <div className="flex h-full flex-col gap-2 text-xs">
-      <div className="flex items-center gap-1.5">
+    <div className="flex flex-col gap-2 text-xs">
+      <div className="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
-          className="rounded border border-neutral-300 px-1.5 py-0.5 text-[10px] dark:border-neutral-700"
+          className={`${BTN_SECONDARY} px-2 py-1 text-[11px]`}
           onClick={() => setIndex(-1)}
           title="Back to the file list"
         >
-          ← Files
+          <Icon name="ArrowLeft" className="size-3" aria-hidden />
+          <span>Files</span>
         </button>
-        <button
-          type="button"
-          className="rounded border border-neutral-300 px-1.5 py-0.5 text-[10px] disabled:opacity-40 dark:border-neutral-700"
-          disabled={safeIndex === 0}
-          onClick={() => setIndex(safeIndex - 1)}
-        >
-          ‹ Prev
-        </button>
-        <span className="text-[10px] text-neutral-400">
-          {safeIndex + 1} / {files.length}
-        </span>
-        <button
-          type="button"
-          className="rounded border border-neutral-300 px-1.5 py-0.5 text-[10px] disabled:opacity-40 dark:border-neutral-700"
-          disabled={safeIndex >= files.length - 1}
-          onClick={() => setIndex(safeIndex + 1)}
-        >
-          Next ›
-        </button>
-        <span className="min-w-0 flex-1 truncate text-right font-mono text-[10px] text-neutral-400">{file.path}</span>
+        <div className="inline-flex items-center rounded-md border border-border bg-background">
+          <button
+            type="button"
+            className="inline-flex items-center px-1.5 py-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+            disabled={safeIndex === 0}
+            aria-label="Previous file"
+            onClick={() => setIndex(safeIndex - 1)}
+          >
+            <Icon name="ChevronLeft" className="size-3.5" aria-hidden />
+          </button>
+          <span className="border-x border-border px-2 font-mono text-[11px] tabular-nums text-muted-foreground">
+            {safeIndex + 1}/{files.length}
+          </span>
+          <button
+            type="button"
+            className="inline-flex items-center px-1.5 py-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+            disabled={safeIndex >= files.length - 1}
+            aria-label="Next file"
+            onClick={() => setIndex(safeIndex + 1)}
+          >
+            <Icon name="ChevronRight" className="size-3.5" aria-hidden />
+          </button>
+        </div>
+
+        <div className="ml-auto inline-flex rounded-md bg-muted p-0.5 text-[11px]">
+          {(["unified", "split"] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              className={`rounded px-2 py-0.5 font-medium capitalize transition-colors ${
+                diffView === mode
+                  ? "bg-background text-foreground shadow-2xs"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+              onClick={() => setDiffView(mode)}
+            >
+              {mode}
+            </button>
+          ))}
+        </div>
       </div>
-      <div className="max-h-[65vh] overflow-y-auto rounded border border-neutral-200 dark:border-neutral-800">
+
+      <div className="flex items-center justify-between gap-2 rounded-t-lg border border-b-0 border-border bg-muted/40 px-3 py-1.5">
+        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground">{file.path}</span>
+        <DiffStatCounts additions={file.additions} deletions={file.deletions} className="shrink-0" />
+      </div>
+      <div className="-mt-2 max-h-[65vh] overflow-y-auto rounded-b-lg border border-border bg-card">
         {file.binary ? (
-          <p className="p-2 text-neutral-500">Binary file not shown.</p>
+          <p className="p-3 text-xs text-muted-foreground">Binary file not shown.</p>
         ) : (
-          <Diff patch={file.patch} path={file.path} />
+          <Diff patch={file.patch} path={file.path} view={diffView} />
         )}
       </div>
     </div>

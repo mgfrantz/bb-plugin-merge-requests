@@ -8,6 +8,8 @@ import { PluginCliError, cliCommand, defineCli, type BbPluginApi } from "@get-bb
 import { z } from "zod";
 import { detailText, resultText, statusText, summariesText } from "./src/format.js";
 import { MrError } from "./src/errors.js";
+import { resolveHostId } from "./src/exec.js";
+import { MrMentionProvider } from "./src/mentions.js";
 import { MrService } from "./src/service.js";
 import { uiContract } from "./ui-contract.js";
 
@@ -146,6 +148,46 @@ export default async function plugin(bb: BbPluginApi) {
   // per call, so nothing long-lived is needed here.
 
   // ---------------------------------------------------------------------------
+  // Composer `#` mention provider: autocomplete PRs/MRs from the current repo.
+  // ---------------------------------------------------------------------------
+  const mentions = new MrMentionProvider(bb, cliPaths);
+
+  bb.ui.registerMentionProvider({
+    id: "mr",
+    label: "Merge Requests",
+    triggers: ["#"],
+    search: (ctx) => mentions.search(ctx),
+    resolve: (itemId) => mentions.resolve(itemId),
+  });
+
+  bb.events.on("thread.active", ({ thread }) => {
+    mentions.warm(thread.id, thread.projectId);
+  });
+
+  function rememberExplicitTarget(
+    threadId: string | undefined,
+    input: { github?: string; gitlab?: string; host?: string },
+  ): void {
+    if (threadId == null || threadId.length === 0) return;
+    const provider =
+      input.github != null && input.github.trim().length > 0
+        ? "github"
+        : input.gitlab != null && input.gitlab.trim().length > 0
+          ? "gitlab"
+          : null;
+    const repository = (provider === "github" ? input.github : input.gitlab)?.trim().replace(/\.git$/, "") ?? "";
+    if (provider === null || repository.length === 0) return;
+    void resolveHostId(bb, threadId)
+      .then((hostId) => {
+        mentions.rememberThreadTarget(threadId, {
+          hostId,
+          target: { provider, host: input.host?.trim() || null, repository },
+        });
+      })
+      .catch(() => {});
+  }
+
+  // ---------------------------------------------------------------------------
   // The `bb mr` command
   // ---------------------------------------------------------------------------
   bb.cli.register(
@@ -279,6 +321,7 @@ export default async function plugin(bb: BbPluginApi) {
                 draft: input.options.draft,
                 fill: input.options.fill,
               });
+              mentions.invalidateRepository(summary.provider, summary.repository);
               return { text: resultText("Created:", summary), summary };
             });
           },
@@ -385,6 +428,7 @@ export default async function plugin(bb: BbPluginApi) {
                 deleteBranch: input.options["delete-branch"],
                 expectedHeadSha: input.options["head-sha"],
               });
+              mentions.invalidateRepository(summary.provider, summary.repository);
               const action =
                 input.options["disable-auto"] === true
                   ? "Auto-merge cancelled."
@@ -410,6 +454,7 @@ export default async function plugin(bb: BbPluginApi) {
                 number: parseNumber(input.positionals.number),
                 action: "ready",
               });
+              mentions.invalidateRepository(summary.provider, summary.repository);
               return { text: resultText("Marked ready.", summary), summary };
             });
           },
@@ -429,6 +474,7 @@ export default async function plugin(bb: BbPluginApi) {
                 number: parseNumber(input.positionals.number),
                 action: "draft",
               });
+              mentions.invalidateRepository(summary.provider, summary.repository);
               return { text: resultText("Marked as draft.", summary), summary };
             });
           },
@@ -452,6 +498,7 @@ export default async function plugin(bb: BbPluginApi) {
                 action: "close",
                 comment: input.options.comment,
               });
+              mentions.invalidateRepository(summary.provider, summary.repository);
               return { text: resultText("Closed.", summary), summary };
             });
           },
@@ -471,6 +518,7 @@ export default async function plugin(bb: BbPluginApi) {
                 number: parseNumber(input.positionals.number),
                 action: "reopen",
               });
+              mentions.invalidateRepository(summary.provider, summary.repository);
               return { text: resultText("Reopened.", summary), summary };
             });
           },
@@ -729,6 +777,7 @@ export default async function plugin(bb: BbPluginApi) {
           draft: input.draft,
           fill: input.fill,
         });
+        mentions.invalidateRepository(summary.provider, summary.repository);
         announceChangeRequest(bb, summary, ctx.threadId ?? null);
         return JSON.stringify(summary);
       } catch (error) {
@@ -821,6 +870,7 @@ export default async function plugin(bb: BbPluginApi) {
           deleteBranch: input.deleteBranch,
           expectedHeadSha: input.headSha,
         });
+        mentions.invalidateRepository(summary.provider, summary.repository);
         return JSON.stringify(summary);
       } catch (error) {
         return toolError(error);
@@ -864,19 +914,26 @@ export default async function plugin(bb: BbPluginApi) {
   // ---------------------------------------------------------------------------
   bb.rpc.register(uiContract, {
     detect: async (input) => {
+      const threadId = input?.threadId ?? null;
       const service = makeService(bb, {
-        threadId: input?.threadId ?? null,
+        threadId,
         cwd: null,
         paths: await cliPaths(),
       });
-      return { target: await service.detect() };
+      const detected = await service.detectWithHost();
+      if (detected != null && threadId != null) {
+        mentions.rememberThreadTarget(threadId, detected);
+        mentions.warm(threadId, null);
+      }
+      return { target: detected?.target ?? null };
     },
     status: async () => {
       const service = makeService(bb, { threadId: null, cwd: null, paths: await cliPaths() });
       return { auths: await service.status() };
     },
     list: async (input) => {
-      const service = makeService(bb, { threadId: null, cwd: null, paths: await cliPaths() });
+      rememberExplicitTarget(input.threadId, input);
+      const service = makeService(bb, { threadId: input.threadId ?? null, cwd: null, paths: await cliPaths() });
       const rows = await service.list({
         github: input.github,
         gitlab: input.gitlab,
@@ -886,10 +943,23 @@ export default async function plugin(bb: BbPluginApi) {
         labels: input.labels,
         limit: input.limit,
       });
+      if (input.state === "all" && rows.length > 0) {
+        const first = rows[0]!;
+        void resolveHostId(bb, input.threadId ?? null)
+          .then((hostId) => {
+            mentions.seedCandidates(
+              hostId,
+              { provider: first.provider, host: input.host?.trim() || null, repository: first.repository },
+              rows,
+            );
+          })
+          .catch(() => {});
+      }
       return { rows };
     },
     view: async (input) => {
-      const service = makeService(bb, { threadId: null, cwd: null, paths: await cliPaths() });
+      rememberExplicitTarget(input.threadId, input);
+      const service = makeService(bb, { threadId: input.threadId ?? null, cwd: null, paths: await cliPaths() });
       try {
         const detail = await service.view({
           github: input.github,
@@ -945,6 +1015,7 @@ export default async function plugin(bb: BbPluginApi) {
         deleteBranch: input.deleteBranch,
         expectedHeadSha: input.expectedHeadSha,
       });
+      mentions.invalidateRepository(summary.provider, summary.repository);
       return { summary };
     },
     setState: async (input) => {
@@ -956,6 +1027,7 @@ export default async function plugin(bb: BbPluginApi) {
         number: input.number,
         action: input.action,
       });
+      mentions.invalidateRepository(summary.provider, summary.repository);
       return { summary };
     },
     setLabels: async (input) => {
@@ -973,6 +1045,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.onDispose(() => {
+    mentions.clear();
     bb.log.info("disposed");
   });
 }

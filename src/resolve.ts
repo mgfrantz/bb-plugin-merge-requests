@@ -21,15 +21,18 @@ export interface RemoteDetectionDeps {
   ghHosts(): Promise<string[]>;
 }
 
-/** GitHub SSH/scp form: git@github.com:owner/name.git */
+/** GitHub/GitLab SSH forms: `git@github.com:owner/name.git` or `ssh://git@github.com/owner/name.git`. */
 function parseSshRemote(url: string): { host: string; path: string } | null {
-  const match = /^git@([^:/]+):(.+?)(?:\.git)?$/.exec(url.trim());
-  if (match === null) return null;
-  return { host: match[1] ?? "", path: match[2] ?? "" };
+  const trimmed = url.trim();
+  const scp = /^[^@/\s]+@([^:/]+):(.+?)(?:\.git)?$/.exec(trimmed);
+  if (scp !== null) return { host: scp[1] ?? "", path: scp[2] ?? "" };
+  const sshUrl = /^ssh:\/\/(?:[^@/\s]+@)?([^:/]+)(?::\d+)?\/(.+?)(?:\.git)?$/.exec(trimmed);
+  if (sshUrl !== null) return { host: sshUrl[1] ?? "", path: sshUrl[2] ?? "" };
+  return null;
 }
 
 function parseHttpsRemote(url: string): { host: string; path: string } | null {
-  const match = /^https?:\/\/([^/]+)\/(.+?)(?:\.git)?$/.exec(url.trim());
+  const match = /^https?:\/\/(?:[^@/\s]+@)?([^/]+)\/(.+?)(?:\.git)?$/.exec(url.trim());
   if (match === null) return null;
   return { host: match[1] ?? "", path: match[2] ?? "" };
 }
@@ -42,23 +45,52 @@ function stripLeadingSlash(path: string): string {
   return path.replace(/^\/+/, "");
 }
 
+/** Resolve a git remote URL directly into a RepoTarget without running git. */
+export async function resolveTargetFromRemoteUrl(
+  url: string,
+  deps: Pick<RemoteDetectionDeps, "glabHosts" | "ghHosts">,
+): Promise<RepoTarget> {
+  const parsed = parseSshRemote(url) ?? parseHttpsRemote(url);
+  if (parsed === null) {
+    throw new MrError(
+      `The origin remote "${url}" is not a GitHub or GitLab URL this plugin understands.`,
+      "failed",
+    );
+  }
+  const provider = await detectProvider(parsed.host, parsed.path, deps);
+  return { provider, host: parsed.host, repository: stripLeadingSlash(parsed.path) };
+}
+
 export async function resolveTarget(
   input: TargetInput,
   deps: RemoteDetectionDeps,
 ): Promise<RepoTarget> {
   if (input.github != null && input.github.trim().length > 0) {
+    const github = input.github.trim().replace(/\.git$/, "");
+    const url = parseHttpsRemote(github) ?? parseSshRemote(github);
+    if (url !== null) {
+      return {
+        provider: "github",
+        host: input.host?.trim() || (/^(github\.com)$/i.test(url.host) ? null : url.host),
+        repository: stripLeadingSlash(url.path),
+      };
+    }
     return {
       provider: "github",
       host: input.host?.trim() || null,
-      repository: input.github.trim().replace(/\.git$/, ""),
+      repository: github,
     };
   }
   if (input.gitlab != null && input.gitlab.trim().length > 0) {
     const gitlab = input.gitlab.trim().replace(/\.git$/, "");
     // A full URL also works: --gitlab https://gitlab.example.com/group/proj
-    const url = parseHttpsRemote(gitlab);
-    if (url !== null && !/^(gitlab\.com)$/i.test(url.host)) {
-      return { provider: "gitlab", host: url.host, repository: stripLeadingSlash(url.path) };
+    const url = parseHttpsRemote(gitlab) ?? parseSshRemote(gitlab);
+    if (url !== null) {
+      return {
+        provider: "gitlab",
+        host: input.host?.trim() || (/^(gitlab\.com)$/i.test(url.host) ? null : url.host),
+        repository: stripLeadingSlash(url.path),
+      };
     }
     return { provider: "gitlab", host: input.host?.trim() || null, repository: gitlab };
   }
@@ -84,21 +116,13 @@ export async function resolveTarget(
       "failed",
     );
   }
-  const ssh = parseSshRemote(url) ?? parseHttpsRemote(url);
-  if (ssh === null) {
-    throw new MrError(
-      `The origin remote "${url}" is not a GitHub or GitLab URL this plugin understands.`,
-      "failed",
-    );
-  }
-  const provider = await detectProvider(ssh.host, ssh.path, deps);
-  return { provider, host: ssh.host, repository: stripLeadingSlash(ssh.path) };
+  return await resolveTargetFromRemoteUrl(url, deps);
 }
 
 async function detectProvider(
   host: string,
   path: string,
-  deps: RemoteDetectionDeps,
+  deps: Pick<RemoteDetectionDeps, "glabHosts" | "ghHosts">,
 ): Promise<ProviderKind> {
   const normalized = host.toLowerCase();
   if (normalized === "github.com" || /\.github\.com$/i.test(normalized)) return "github";

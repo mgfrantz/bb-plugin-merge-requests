@@ -11,6 +11,7 @@ import type {
   CrComment,
   CrDetail,
   CrLabel,
+  CrMentionCandidate,
   CrMergeMethod,
   CrReviewDecision,
   CrState,
@@ -114,7 +115,7 @@ export class GitLabProvider {
     target: RepoTarget,
     method: "GET" | "POST" | "PUT" | "DELETE",
     path: string,
-    options: { body?: unknown; graphql?: { query: string; variables?: Raw }; slow?: boolean } = {},
+    options: { body?: unknown; graphql?: { query: string; variables?: Raw }; slow?: boolean; timeoutMs?: number } = {},
   ): Promise<unknown> {
     const args = ["api"];
     if (options.graphql != null) {
@@ -140,6 +141,7 @@ export class GitLabProvider {
       cwd: this.cwd,
       stdin,
       slow: options.slow,
+      timeoutMs: options.timeoutMs,
     });
     if (result.exitCode !== 0) throw glabFailure(method, path, result);
     const text = result.stdout.trim();
@@ -206,6 +208,37 @@ export class GitLabProvider {
       autoMerge,
       pipelineUrl: pipelineUrlOf(this.projectUrl(target, raw), pipeline),
     };
+  }
+
+  async listMentions(
+    target: RepoTarget,
+    limit: number,
+    timeoutMs?: number,
+  ): Promise<CrMentionCandidate[]> {
+    const params = new URLSearchParams({
+      state: "all",
+      order_by: "updated_at",
+      sort: "desc",
+      per_page: String(Math.min(limit, 100)),
+    });
+    const raw = await this.api(target, "GET", `${MR_PATH(target.repository)}?${params.toString()}`, { timeoutMs });
+    if (!Array.isArray(raw)) return [];
+    return (raw as Raw[]).slice(0, limit).map((row) => this.toSummary(target, row));
+  }
+
+  async viewMention(
+    target: RepoTarget,
+    iid: number,
+    timeoutMs?: number,
+  ): Promise<CrMentionCandidate | null> {
+    try {
+      const raw = await this.api(target, "GET", `${MR_PATH(target.repository)}/${iid}`, { timeoutMs });
+      if (raw === null || typeof raw !== "object") return null;
+      return this.toSummary(target, raw as Raw);
+    } catch (error) {
+      if (error instanceof MrError && error.code === "not-found") return null;
+      throw error;
+    }
   }
 
   async list(

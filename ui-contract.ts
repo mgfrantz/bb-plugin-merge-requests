@@ -75,6 +75,7 @@ const authSchema = z.object({
 });
 
 const listInput = targetSchema.extend({
+  threadId: z.string().min(1).max(64).optional(),
   state: z.enum(["open", "closed", "merged", "all"]),
   author: z.string().max(100).optional(),
   labels: z.array(z.string().max(100)).max(10).optional(),
@@ -112,6 +113,7 @@ export const uiContract = defineRpcContract({
   view: {
     experimental_retryable: true,
     input: targetSchema.extend({
+      threadId: z.string().min(1).max(64).optional(),
       number: z.number().int().min(1),
       withDiff: z.boolean(),
       comments: z.number().int().min(0).max(100),

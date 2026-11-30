@@ -6,12 +6,13 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { HINT_GH_SETUP, HINT_GLAB_SETUP, MrError } from "./errors.js";
 import { GitHubProvider } from "./github.js";
 import { GitLabProvider } from "./gitlab.js";
-import { resolveTarget, type TargetInput } from "./resolve.js";
+import { resolveTarget, resolveTargetFromRemoteUrl, type TargetInput } from "./resolve.js";
 import { GITHUB_CAPABILITIES, GITLAB_CAPABILITIES } from "./types.js";
 import type {
   CrComment,
   CrDetail,
   CrLabel,
+  CrMentionCandidate,
   CrMergeMethod,
   CrSummary,
   ProviderCapabilities,
@@ -21,7 +22,14 @@ import type {
 
 export interface ServiceContext {
   readonly threadId?: string | null;
+  readonly projectId?: string | null;
+  readonly hostId?: string | null;
   readonly cwd?: string | null;
+}
+
+export interface DetectedRepo {
+  readonly target: RepoTarget;
+  readonly hostId: string;
 }
 
 export interface ListInput {
@@ -60,14 +68,19 @@ export interface TagInput {
 }
 
 export class MrService {
+  private readonly hostIdPromise: Promise<string>;
   private readonly runnerPromise: Promise<HostRunner>;
 
   constructor(
     private readonly bb: BbPluginApi,
     private readonly context: ServiceContext,
-    paths: Partial<Record<"gh" | "glab", string>> = {},
+    private readonly paths: Partial<Record<"gh" | "glab", string>> = {},
   ) {
-    this.runnerPromise = resolveHostId(bb, context.threadId).then(
+    this.hostIdPromise =
+      context.hostId != null && context.hostId.length > 0
+        ? Promise.resolve(context.hostId)
+        : resolveHostId(bb, context.threadId);
+    this.runnerPromise = this.hostIdPromise.then(
       (hostId) => new HostRunner(bb, hostId, paths),
     );
   }
@@ -76,14 +89,14 @@ export class MrService {
     return await this.runnerPromise;
   }
 
-  private async target(input: TargetInput): Promise<RepoTarget> {
-    const runner = await this.runner();
-    const detection = {
+  private detectionDeps(runner: HostRunner, timeoutMs?: number) {
+    return {
       remoteUrl: async (cwd: string): Promise<string | null> => {
         const result = await runner.run({
           tool: "git",
           args: ["remote", "get-url", "origin"],
           cwd,
+          timeoutMs,
         });
         if (result.exitCode !== 0) return null;
         return result.stdout.trim() || null;
@@ -103,9 +116,13 @@ export class MrService {
         }
       },
     };
+  }
+
+  private async target(input: TargetInput): Promise<RepoTarget> {
+    const runner = await this.runner();
     return await resolveTarget(
       { github: input.github, gitlab: input.gitlab, host: input.host, cwd: this.context.cwd ?? undefined },
-      detection,
+      this.detectionDeps(runner),
     );
   }
 
@@ -137,28 +154,165 @@ export class MrService {
   }
 
   /**
-   * Best-effort repository detection for the side panel: the thread's
-   * checkout origin, or null when there is nothing to read. Never throws.
-   * When the caller gave no cwd, the thread's own environment checkout is it.
+   * Best-effort repository detection for the side panel and `#` mention
+   * autocomplete: inspects the thread's checkout (or an immediate child repo
+   * inside a personal workspace), then falls back to the project's git remote
+   * or default source. Never throws.
    */
-  async detect(input: TargetInput = {}): Promise<RepoTarget | null> {
+  async detectWithHost(
+    input: TargetInput = {},
+    options: { preferredRepository?: string | null; timeoutMs?: number } = {},
+  ): Promise<DetectedRepo | null> {
+    const timeoutMs = options.timeoutMs ?? 4_000;
     try {
-      let context: MrService = this;
-      if ((this.context.cwd == null || this.context.cwd.length === 0) && this.context.threadId != null) {
+      // Explicit repository flags take precedence.
+      if (
+        (input.github != null && input.github.trim().length > 0) ||
+        (input.gitlab != null && input.gitlab.trim().length > 0)
+      ) {
+        const hostId = await this.hostIdPromise;
+        return { target: await this.target(input), hostId };
+      }
+
+      let resolvedProjectId: string | null = this.context.projectId ?? null;
+      let envHostId: string | null = this.context.hostId ?? null;
+      let envPath: string | null = this.context.cwd ?? null;
+
+      if (this.context.threadId != null && this.context.threadId.length > 0) {
         try {
           const thread = await this.bb.sdk.threads.get({ threadId: this.context.threadId });
-          if (thread.environmentId != null) {
+          resolvedProjectId ??= thread.projectId;
+          if (thread.environmentId != null && (envPath == null || envPath.length === 0 || envHostId == null)) {
             const environment = await this.bb.sdk.environments.get({ environmentId: thread.environmentId });
-            context = new MrService(this.bb, { threadId: this.context.threadId, cwd: environment.path }, {});
+            envHostId ??= environment.hostId;
+            if (envPath == null || envPath.length === 0) envPath = environment.path;
           }
         } catch {
-          // Fall through with the caller's context.
+          // Fall through to project/primary detection.
         }
       }
-      return await context.target(input);
+
+      // 1. Check the checkout directory itself, and if it is a workspace
+      // folder holding a cloned repo (e.g. Personal workspace), scan direct
+      // child directories.
+      if (envPath != null && envPath.length > 0) {
+        const hostId = envHostId ?? (await this.hostIdPromise);
+        const runner = new HostRunner(this.bb, hostId, this.paths);
+        const deps = this.detectionDeps(runner, timeoutMs);
+        const directUrl = await deps.remoteUrl(envPath).catch(() => null);
+        if (directUrl != null) {
+          try {
+            return { target: await resolveTargetFromRemoteUrl(directUrl, deps), hostId };
+          } catch {
+            // Unrecognized remote URL; keep trying fallbacks.
+          }
+        }
+        const childTarget = await this.detectChildRepo(hostId, envPath, deps, options.preferredRepository);
+        if (childTarget != null) return { target: childTarget, hostId };
+      }
+
+      // 2. Project metadata (covers new-thread composers and standard projects).
+      if (resolvedProjectId != null && resolvedProjectId.length > 0) {
+        try {
+          const project = await this.bb.sdk.projects.get({ projectId: resolvedProjectId });
+          const defaultSource = project.sources.find((source) => source.isDefault) ?? project.sources[0] ?? null;
+          const hostId = envHostId ?? defaultSource?.hostId ?? (await this.hostIdPromise);
+          const runner = new HostRunner(this.bb, hostId, this.paths);
+          const deps = this.detectionDeps(runner, timeoutMs);
+
+          if (project.gitRemoteUrl != null && project.gitRemoteUrl.trim().length > 0) {
+            try {
+              return { target: await resolveTargetFromRemoteUrl(project.gitRemoteUrl, deps), hostId };
+            } catch {
+              // Unrecognized remote URL; try source checkout path.
+            }
+          }
+          if (defaultSource != null && defaultSource.path.length > 0) {
+            const sourceUrl = await deps.remoteUrl(defaultSource.path).catch(() => null);
+            if (sourceUrl != null) {
+              try {
+                return { target: await resolveTargetFromRemoteUrl(sourceUrl, deps), hostId };
+              } catch {
+                // Fall through.
+              }
+            }
+          }
+        } catch {
+          // Project lookup failed or personal project has no git remote.
+        }
+      }
+
+      return null;
     } catch {
       return null;
     }
+  }
+
+  private async detectChildRepo(
+    hostId: string,
+    workspacePath: string,
+    deps: ReturnType<MrService["detectionDeps"]>,
+    preferredRepository?: string | null,
+  ): Promise<RepoTarget | null> {
+    try {
+      const listing = await this.bb.sdk.hosts.directory({ hostId, path: workspacePath });
+      const candidates = listing.entries
+        .filter((entry) => entry.kind === "directory" && !entry.name.startsWith(".") && entry.name !== "node_modules")
+        .slice(0, 8);
+      if (candidates.length === 0) return null;
+      const results = await Promise.all(
+        candidates.map(async (entry): Promise<RepoTarget | null> => {
+          try {
+            const url = await deps.remoteUrl(entry.path);
+            if (url == null) return null;
+            return await resolveTargetFromRemoteUrl(url, deps);
+          } catch {
+            return null;
+          }
+        }),
+      );
+      const repos = results.filter((repo): repo is RepoTarget => repo !== null);
+      if (repos.length === 0) return null;
+      if (preferredRepository != null && preferredRepository.length > 0) {
+        const preferred = repos.find(
+          (repo) => repo.repository.toLowerCase() === preferredRepository.toLowerCase(),
+        );
+        if (preferred != null) return preferred;
+      }
+      return repos[0] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Best-effort repository detection for the side panel: the thread's
+   * checkout origin, or null when there is nothing to read. Never throws.
+   */
+  async detect(input: TargetInput = {}): Promise<RepoTarget | null> {
+    return (await this.detectWithHost(input))?.target ?? null;
+  }
+
+  async listMentions(
+    target: RepoTarget,
+    limit: number,
+    timeoutMs?: number,
+  ): Promise<CrMentionCandidate[]> {
+    if (target.provider === "github") {
+      return await (await this.github(target)).listMentions(target, limit, timeoutMs);
+    }
+    return await (await this.gitlab(target)).listMentions(target, limit, timeoutMs);
+  }
+
+  async viewMention(
+    target: RepoTarget,
+    number: number,
+    timeoutMs?: number,
+  ): Promise<CrMentionCandidate | null> {
+    if (target.provider === "github") {
+      return await (await this.github(target)).viewMention(target, number, timeoutMs);
+    }
+    return await (await this.gitlab(target)).viewMention(target, number, timeoutMs);
   }
 
   async list(input: TargetInput & ListInput): Promise<CrSummary[]> {
@@ -270,7 +424,9 @@ export class MrService {
 
   async review(input: TargetInput & { number: number } & ReviewInput): Promise<void> {
     const target = await this.target(input);
-    await this.requireCapability(target, "requestChanges", "requesting changes");
+    if (input.verdict === "request-changes") {
+      await this.requireCapability(target, "requestChanges", "requesting changes");
+    }
     if (target.provider === "github") {
       return await (await this.github(target)).review(target, input.number, input.verdict, input.body);
     }
@@ -308,7 +464,9 @@ export class MrService {
     input: TargetInput & { number: number; action: "ready" | "draft" | "close" | "reopen"; comment?: string | undefined },
   ): Promise<CrSummary> {
     const target = await this.target(input);
-    await this.requireCapability(target, "readyDraft", "draft/ready");
+    if (input.action === "ready" || input.action === "draft") {
+      await this.requireCapability(target, "readyDraft", "draft/ready");
+    }
     if (target.provider === "github") {
       return await (await this.github(target)).setState(target, input.number, input.action, input.comment);
     }
