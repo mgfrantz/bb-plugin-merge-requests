@@ -1,0 +1,63 @@
+# bb-plugin-merge-requests
+
+Create, review, approve, merge, and tag **GitHub pull requests** (through `gh`)
+and **GitLab merge requests** (through `glab`) from BB.
+
+One command set covers both hosts. Without repository flags, the current
+checkout's `origin` decides GitHub or GitLab; pass `--github owner/name` or
+`--gitlab group/project` (plus `--host` for self-hosted instances) to act
+outside it. Every command accepts `--json`.
+
+## What it does
+
+- `bb mr status` — is `gh`/`glab` installed and logged in on the host machine?
+- `bb mr list` — open/closed/merged change requests with CI, review, conflict,
+  and label state.
+- `bb mr view` — description, per-job CI checks, approvals, reviewers, labels,
+  comments, and optionally the full diff.
+- `bb mr create` — open a PR/MR from the current branch (`--fill` derives
+  title/body from the commits; GitLab needs `--head`).
+- `bb mr comment` / `approve` / `request-changes` — review actions.
+- `bb mr merge` — merge now with a method, arm or cancel auto-merge, and
+  optionally delete the source branch. `--head-sha` refuses to merge a branch
+  that moved since it was read.
+- `bb mr ready` / `draft` / `close` / `reopen` — lifecycle.
+- `bb mr tag add|remove|list` — labels.
+- `bb mr update-branch` — bring the source branch up to date (rebase on GitLab).
+- `bb mr revert` — open a revert PR (GitHub only in v1).
+
+Agent tools (`mr_list`, `mr_view`, `mr_create`, `mr_comment`, `mr_review`,
+`mr_merge`, `mr_tag`) do the same from a thread without a shell. The bundled
+`merge-requests` skill teaches agents the workflow.
+
+## How it runs
+
+Subprocesses never run in the server. The plugin ships a host entry: the
+server resolves the invoking thread's host, calls the entry through host RPC,
+and that entry runs `gh`/`glab`/`git` on the machine that holds the checkout
+and the CLI credentials. Credentials are whatever `gh auth login` /
+`glab auth login` (or `GH_TOKEN` / `GL_TOKEN`) already provide on that machine
+— this plugin stores none.
+
+Per-host capabilities are declared, not assumed: GitHub offers merge/squash/
+rebase, auto-merge, revert, request-changes; GitLab offers merge/squash,
+auto-merge (pipeline-based), and request-changes on GitLab 17.2+. Asking for
+something a host cannot do is a clean error, never a wrong action.
+
+## Setup
+
+1. On each machine that will act on repositories, install and authenticate:
+   - GitHub: `gh` ([cli.github.com](https://cli.github.com)) + `gh auth login`
+     or a `GH_TOKEN` in the daemon environment.
+   - GitLab: `glab` ([gitlab.com/gitlab-org/cli](https://gitlab.com/gitlab-org/cli))
+     + `glab auth login` or a `GL_TOKEN`.
+2. Optional settings (`bb plugin config merge-requests`): explicit `gh`/`glab`
+   binary paths when the daemon's PATH misses them (the plugin also probes
+   `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, and `/snap/bin`).
+
+## Building
+
+```
+npm install --include=dev
+bb plugin build
+```

@@ -1,0 +1,851 @@
+// bb-plugin-merge-requests — create, review, approve, merge, and tag GitHub
+// pull requests and GitLab merge requests from BB.
+//
+// Subprocesses never run here: the server resolves the invoking thread's host,
+// calls the plugin's own host entry, and that entry runs gh/glab/git on the
+// machine that holds the checkout and the CLI credentials.
+import { PluginCliError, cliCommand, defineCli, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import { detailText, resultText, statusText, summariesText } from "./src/format.js";
+import { MrError } from "./src/errors.js";
+import { MrService } from "./src/service.js";
+
+type RepoOptions = {
+  github: { type: "string"; description: string };
+  gitlab: { type: "string"; description: string };
+  host: { type: "string"; description: string };
+};
+
+const REPO_OPTIONS: RepoOptions = {
+  github: { type: "string", description: "GitHub repository as owner/name or a full URL" },
+  gitlab: { type: "string", description: "GitLab project as group/project or a full URL" },
+  host: { type: "string", description: "Host override for self-hosted instances (with --github or --gitlab)" },
+};
+
+type RepoOptionName = keyof RepoOptions;
+
+function withRepoOptions<const T extends Record<string, unknown>>(options: T): T & RepoOptions {
+  return { ...REPO_OPTIONS, ...options };
+}
+
+const atMostOneRepoFlag = {
+  kind: "at-most-one",
+  options: ["github", "gitlab"],
+} as const;
+
+const repoRequires = {
+  kind: "requires",
+  option: "host",
+  needs: ["github", "gitlab"],
+} as const;
+
+function mrNumberPositional() {
+  return [{ name: "number", description: "The pull request number (#) or merge request iid (!)", required: true }] as const;
+}
+
+function parseNumber(raw: string): number {
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    throw new PluginCliError(`"${raw}" is not a pull request number.`, { code: "invalid_value" });
+  }
+  return parsed;
+}
+
+function toJsonOption() {
+  return { json: { type: "boolean", description: "Emit machine-readable JSON" } } as const;
+}
+
+/** Run one service call, mapping MrError to the CLI's error envelope. */
+async function runCommand(
+  bb: BbPluginApi,
+  ctx: { threadId?: string | null; cwd?: string | null; signal?: AbortSignal },
+  json: boolean,
+  paths: Partial<Record<"gh" | "glab", string>>,
+  work: (service: MrService) => Promise<{ text: string; summary?: unknown }>,
+): Promise<{ exitCode: number; stdout: string }> {
+  try {
+    const service = new MrService(bb, { threadId: ctx.threadId, cwd: ctx.cwd }, paths);
+    const { text, summary } = await work(service);
+    return { exitCode: 0, stdout: json ? JSON.stringify({ ok: true, result: summary ?? text }) : text };
+  } catch (error) {
+    if (error instanceof MrError) {
+      throw new PluginCliError(error.message, {
+        code: error.code,
+        hint: error.hint,
+      });
+    }
+    throw error;
+  }
+}
+
+export default async function plugin(bb: BbPluginApi) {
+  bb.log.info("loaded");
+
+  const settings = bb.settings.define({
+    githubCliPath: {
+      type: "string",
+      label: "gh binary path (optional override)",
+      default: "",
+    },
+    gitlabCliPath: {
+      type: "string",
+      label: "glab binary path (optional override)",
+      default: "",
+    },
+  });
+
+  /** Optional explicit binary paths; empty strings mean "probe the usual spots". */
+  async function cliPaths(): Promise<Partial<Record<"gh" | "glab", string>>> {
+    try {
+      const values = await settings.get();
+      return {
+        gh: typeof values.githubCliPath === "string" && values.githubCliPath.length > 0 ? values.githubCliPath : undefined,
+        glab: typeof values.gitlabCliPath === "string" && values.gitlabCliPath.length > 0 ? values.gitlabCliPath : undefined,
+      };
+    } catch {
+      return {};
+    }
+  }
+
+  // Subprocess routing: the HostRunner inside src/exec.ts resolves the host
+  // per call, so nothing long-lived is needed here.
+
+  // ---------------------------------------------------------------------------
+  // The `bb mr` command
+  // ---------------------------------------------------------------------------
+  bb.cli.register(
+    defineCli({
+      name: "mr",
+      summary: "GitHub pull requests and GitLab merge requests",
+      description:
+        "Create, review, approve, merge, and tag pull requests (GitHub, via gh) and " +
+        "merge requests (GitLab, via glab). Without repository flags, the current " +
+        "checkout's origin decides GitHub or GitLab.",
+      root: cliCommand({
+        summary: "Overview of the bb mr command",
+        run() {
+          return {
+            exitCode: 0,
+            stdout:
+              "Usage:\n" +
+              "  bb mr status\n" +
+              "  bb mr list [--state open|closed|merged|all] [--author login] [--label name]\n" +
+              "  bb mr view <number> [--diff] [--comments N]\n" +
+              "  bb mr create [--title T] [--body B] [--base B] [--head H] [--draft] [--fill]\n" +
+              "  bb mr comment <number> --body TEXT\n" +
+              "  bb mr approve <number> [--body TEXT]\n" +
+              "  bb mr request-changes <number> --body TEXT\n" +
+              "  bb mr merge <number> [--method merge|squash|rebase] [--auto] [--disable-auto]\n" +
+              "      [--delete-branch] [--head-sha SHA]\n" +
+              "  bb mr ready <number> | draft <number> | close <number> | reopen <number>\n" +
+              "  bb mr tag add <number> <labels...> | tag remove <number> <labels...> | tag list\n" +
+              "  bb mr update-branch <number>\n" +
+              "  bb mr revert <number>\n\n" +
+              "Every command accepts --github owner/name or --gitlab group/project to name the\n" +
+              "repository (plus --host for self-hosted), otherwise the checkout's origin wins.\n" +
+              "Every command accepts --json for machine-readable output.",
+          };
+        },
+      }),
+      commands: {
+        status: cliCommand({
+          summary: "Show gh and glab availability and login on the host machine",
+          options: toJsonOption(),
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => ({
+              text: statusText(await service.status()),
+            }));
+          },
+        }),
+
+        list: cliCommand({
+          summary: "List pull requests or merge requests",
+          options: withRepoOptions({
+            state: {
+              type: "enum",
+              values: ["open", "closed", "merged", "all"],
+              default: "open",
+              description: "Change request state",
+            },
+            author: { type: "string", description: "Filter by author login/username" },
+            label: { type: "string", description: "Filter by label (comma-separated means all of them)" },
+            limit: { type: "integer", min: 1, max: 100, default: 30, description: "How many to show" },
+            json: { type: "boolean", description: "Emit machine-readable JSON" },
+          }),
+          constraints: [atMostOneRepoFlag],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              const rows = await service.list({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+                state: input.options.state,
+                author: input.options.author,
+                labels: input.options.label?.split(",").map((label) => label.trim()).filter((label) => label.length > 0),
+                limit: input.options.limit,
+              });
+              return {
+                text: summariesText(
+                  rows,
+                  `${input.options.state} change requests${rows.length > 0 ? ` (${rows.length})` : ""}:`,
+                ),
+                summary: rows,
+              };
+            });
+          },
+        }),
+
+        view: cliCommand({
+          summary: "Read one change request: description, CI checks, approvals, comments",
+          options: withRepoOptions({
+            diff: { type: "boolean", description: "Include the full diff" },
+            comments: { type: "integer", min: 0, max: 100, default: 20, description: "How many comments to include" },
+            json: { type: "boolean", description: "Emit machine-readable JSON" },
+          }),
+          positionals: mrNumberPositional(),
+          constraints: [atMostOneRepoFlag],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              const detail = await service.view({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+                number: parseNumber(input.positionals.number),
+                withComments: input.options.comments,
+                withDiff: input.options.diff,
+              });
+              return { text: detailText(detail), summary: detail };
+            });
+          },
+        }),
+
+        create: cliCommand({
+          summary: "Create a pull request or merge request from the current branch",
+          options: withRepoOptions({
+            title: { type: "string", description: "Title; omit with --fill to take it from the commits" },
+            body: { type: "string", description: "Description text" },
+            base: { type: "string", description: "Target branch (defaults to the repository default)" },
+            head: { type: "string", description: "Source branch (defaults to the current branch for GitHub)" },
+            draft: { type: "boolean", description: "Create as a draft" },
+            fill: { type: "boolean", description: "Derive title and body from the branch's commits" },
+            json: { type: "boolean", description: "Emit machine-readable JSON" },
+          }),
+          constraints: [atMostOneRepoFlag, repoRequires],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              const summary = await service.create({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+                title: input.options.title,
+                body: input.options.body,
+                base: input.options.base,
+                head: input.options.head,
+                draft: input.options.draft,
+                fill: input.options.fill,
+              });
+              return { text: resultText("Created:", summary), summary };
+            });
+          },
+        }),
+
+        comment: cliCommand({
+          summary: "Comment on a change request",
+          options: withRepoOptions({
+            body: { type: "string", description: "Comment text", required: true },
+            json: { type: "boolean", description: "Emit machine-readable JSON" },
+          }),
+          positionals: mrNumberPositional(),
+          constraints: [atMostOneRepoFlag],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              await service.comment({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+                number: parseNumber(input.positionals.number),
+                body: input.options.body,
+              });
+              return { text: "Comment posted." };
+            });
+          },
+        }),
+
+        approve: cliCommand({
+          summary: "Approve a change request, with an optional note",
+          options: withRepoOptions({
+            body: { type: "string", description: "Optional approval note" },
+            json: { type: "boolean", description: "Emit machine-readable JSON" },
+          }),
+          positionals: mrNumberPositional(),
+          constraints: [atMostOneRepoFlag],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              await service.review({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+                number: parseNumber(input.positionals.number),
+                verdict: "approve",
+                body: input.options.body,
+              });
+              return { text: "Approved." };
+            });
+          },
+        }),
+
+        "request-changes": cliCommand({
+          summary: "Request changes on a change request",
+          options: withRepoOptions({
+            body: { type: "string", description: "What needs changing", required: true },
+            json: { type: "boolean", description: "Emit machine-readable JSON" },
+          }),
+          positionals: mrNumberPositional(),
+          constraints: [atMostOneRepoFlag],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              await service.review({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+                number: parseNumber(input.positionals.number),
+                verdict: "request-changes",
+                body: input.options.body,
+              });
+              return { text: "Changes requested." };
+            });
+          },
+        }),
+
+        merge: cliCommand({
+          summary: "Merge, or arm/disable auto-merge on, a change request",
+          options: withRepoOptions({
+            method: {
+              type: "enum",
+              values: ["merge", "squash", "rebase"],
+              default: "merge",
+              description: "Merge strategy (GitHub: all three; GitLab: merge and squash)",
+            },
+            auto: { type: "boolean", description: "Merge automatically when CI passes" },
+            "disable-auto": { type: "boolean", description: "Cancel auto-merge" },
+            "delete-branch": { type: "boolean", description: "Delete the source branch after merging" },
+            "head-sha": {
+              type: "string",
+              description: "Refuse to merge unless the head is still this commit (recommended after a read)",
+            },
+            json: { type: "boolean", description: "Emit machine-readable JSON" },
+          }),
+          positionals: mrNumberPositional(),
+          constraints: [atMostOneRepoFlag],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              const summary = await service.merge({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+                number: parseNumber(input.positionals.number),
+                method: input.options.method,
+                auto: input.options.auto,
+                disableAuto: input.options["disable-auto"],
+                deleteBranch: input.options["delete-branch"],
+                expectedHeadSha: input.options["head-sha"],
+              });
+              const action =
+                input.options["disable-auto"] === true
+                  ? "Auto-merge cancelled."
+                  : input.options.auto === true
+                    ? "Auto-merge armed; it lands when the host accepts it."
+                    : "Merged.";
+              return { text: resultText(action, summary), summary };
+            });
+          },
+        }),
+
+        ready: cliCommand({
+          summary: "Mark a change request ready for review",
+          options: withRepoOptions({ json: { type: "boolean", description: "Emit machine-readable JSON" } }),
+          positionals: mrNumberPositional(),
+          constraints: [atMostOneRepoFlag],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              const summary = await service.setState({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+                number: parseNumber(input.positionals.number),
+                action: "ready",
+              });
+              return { text: resultText("Marked ready.", summary), summary };
+            });
+          },
+        }),
+
+        draft: cliCommand({
+          summary: "Convert a change request to a draft",
+          options: withRepoOptions({ json: { type: "boolean", description: "Emit machine-readable JSON" } }),
+          positionals: mrNumberPositional(),
+          constraints: [atMostOneRepoFlag],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              const summary = await service.setState({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+                number: parseNumber(input.positionals.number),
+                action: "draft",
+              });
+              return { text: resultText("Marked as draft.", summary), summary };
+            });
+          },
+        }),
+
+        close: cliCommand({
+          summary: "Close a change request without merging",
+          options: withRepoOptions({
+            comment: { type: "string", description: "Optional closing comment" },
+            json: { type: "boolean", description: "Emit machine-readable JSON" },
+          }),
+          positionals: mrNumberPositional(),
+          constraints: [atMostOneRepoFlag],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              const summary = await service.setState({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+                number: parseNumber(input.positionals.number),
+                action: "close",
+                comment: input.options.comment,
+              });
+              return { text: resultText("Closed.", summary), summary };
+            });
+          },
+        }),
+
+        reopen: cliCommand({
+          summary: "Reopen a closed change request",
+          options: withRepoOptions({ json: { type: "boolean", description: "Emit machine-readable JSON" } }),
+          positionals: mrNumberPositional(),
+          constraints: [atMostOneRepoFlag],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              const summary = await service.setState({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+                number: parseNumber(input.positionals.number),
+                action: "reopen",
+              });
+              return { text: resultText("Reopened.", summary), summary };
+            });
+          },
+        }),
+
+        "tag add": cliCommand({
+          summary: "Add labels to a change request",
+          options: withRepoOptions({ json: { type: "boolean", description: "Emit machine-readable JSON" } }),
+          positionals: [
+            { name: "number", description: "The pull request number or merge request iid", required: true },
+            { name: "labels", description: "Label names to add", required: true, variadic: true },
+          ],
+          constraints: [atMostOneRepoFlag],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              const summary = await service.setLabels({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+                number: parseNumber(input.positionals.number),
+                add: input.positionals.labels,
+                remove: [],
+              });
+              return { text: resultText("Labels added.", summary), summary };
+            });
+          },
+        }),
+
+        "tag remove": cliCommand({
+          summary: "Remove labels from a change request",
+          options: withRepoOptions({ json: { type: "boolean", description: "Emit machine-readable JSON" } }),
+          positionals: [
+            { name: "number", description: "The pull request number or merge request iid", required: true },
+            { name: "labels", description: "Label names to remove", required: true, variadic: true },
+          ],
+          constraints: [atMostOneRepoFlag],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              const summary = await service.setLabels({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+                number: parseNumber(input.positionals.number),
+                add: [],
+                remove: input.positionals.labels,
+              });
+              return { text: resultText("Labels removed.", summary), summary };
+            });
+          },
+        }),
+
+        "tag list": cliCommand({
+          summary: "List the labels a repository offers",
+          options: withRepoOptions({ json: { type: "boolean", description: "Emit machine-readable JSON" } }),
+          constraints: [atMostOneRepoFlag, repoRequires],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              const labels = await service.repoLabels({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+              });
+              const text =
+                labels.length === 0
+                  ? "No labels."
+                  : labels.map((label) => `${label.name}${label.color != null ? ` (${label.color})` : ""}`).join("\n");
+              return { text, summary: labels };
+            });
+          },
+        }),
+
+        "update-branch": cliCommand({
+          summary: "Update the source branch with the target branch (rebase on GitLab)",
+          options: withRepoOptions({ json: { type: "boolean", description: "Emit machine-readable JSON" } }),
+          positionals: mrNumberPositional(),
+          constraints: [atMostOneRepoFlag],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              await service.updateBranch({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+                number: parseNumber(input.positionals.number),
+              });
+              return { text: "Branch update started." };
+            });
+          },
+        }),
+
+        revert: cliCommand({
+          summary: "Open a revert pull request for a merged one (GitHub only)",
+          options: withRepoOptions({ json: { type: "boolean", description: "Emit machine-readable JSON" } }),
+          positionals: mrNumberPositional(),
+          constraints: [atMostOneRepoFlag],
+          async run(input, ctx) {
+            return runCommand(bb, ctx, input.options.json, await cliPaths(), async (service) => {
+              const summary = await service.revert({
+                github: input.options.github,
+                gitlab: input.options.gitlab,
+                host: input.options.host,
+                number: parseNumber(input.positionals.number),
+              });
+              return { text: resultText("Revert pull request opened:", summary), summary };
+            });
+          },
+        }),
+      },
+    }),
+  );
+
+  // ---------------------------------------------------------------------------
+  // Agent tools
+  // ---------------------------------------------------------------------------
+  const targetParams = {
+    github: z.string().optional().describe("GitHub repository as owner/name or a full URL"),
+    gitlab: z.string().optional().describe("GitLab project as group/project or a full URL"),
+    host: z.string().optional().describe("Host override for self-hosted instances"),
+  } as const;
+
+  function toolError(error: unknown): string {
+    if (error instanceof MrError) {
+      return `Error (${error.code}): ${error.message}${error.hint != null ? `\nHint: ${error.hint}` : ""}`;
+    }
+    return `Error: ${error instanceof Error ? error.message : String(error)}`;
+  }
+
+  /** Thread context for tools: cwd comes from the thread's environment checkout. */
+  async function toolContext(ctx: { threadId?: string | null }): Promise<{
+    threadId?: string | null;
+    cwd?: string | null;
+    paths: Partial<Record<"gh" | "glab", string>>;
+  }> {
+    const paths: Partial<Record<"gh" | "glab", string>> = {};
+    {
+      const values = await cliPaths();
+      if (values.gh != null) paths.gh = values.gh;
+      if (values.glab != null) paths.glab = values.glab;
+    }
+    let cwd: string | null = null;
+    if (ctx.threadId != null) {
+      try {
+        const thread = await bb.sdk.threads.get({ threadId: ctx.threadId });
+        if (thread.environmentId != null) {
+          const environment = await bb.sdk.environments.get({ environmentId: thread.environmentId });
+          cwd = environment.path;
+        }
+      } catch {
+        cwd = null;
+      }
+    }
+    return { threadId: ctx.threadId, cwd, paths };
+  }
+
+  function makeService(
+    bb: BbPluginApi,
+    context: { threadId?: string | null; cwd?: string | null; paths?: Partial<Record<"gh" | "glab", string>> },
+  ): MrService {
+    return new MrService(bb, { threadId: context.threadId, cwd: context.cwd }, context.paths ?? {});
+  }
+
+  bb.agents.registerTool({
+    name: "mr_list",
+    description:
+      "List GitHub pull requests or GitLab merge requests for a repository: number, title, state, CI status, review decision, conflicts, labels. Read-only.",
+    instructions:
+      "Detects the repository from the thread's checkout; pass `github` or `gitlab` only when working outside it.",
+    presentation: { label: { pending: "Listing change requests", completed: "Listed change requests" } },
+    parameters: z.object({
+      ...targetParams,
+      state: z.enum(["open", "closed", "merged", "all"]).default("open"),
+      author: z.string().optional(),
+      label: z.string().optional().describe("Single label, or comma-separated to require all"),
+      limit: z.number().int().min(1).max(100).default(30),
+    }),
+    async execute(input, ctx) {
+      try {
+        const context = await toolContext(ctx);
+        const service = makeService(bb, context);
+        const rows = await service.list({
+          github: input.github,
+          gitlab: input.gitlab,
+          host: input.host,
+          state: input.state,
+          author: input.author,
+          labels: input.label?.split(",").map((label) => label.trim()).filter((label) => label.length > 0),
+          limit: input.limit,
+        });
+        return rows.map((row) => summaryLineShort(row)).join("\n");
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "mr_view",
+    description:
+      "Read one GitHub pull request or GitLab merge request: description, CI checks per job, approvals, requested reviewers, labels, recent comments, and optionally the diff. Read-only.",
+    instructions:
+      "Use mr_view before acting on a change request; its headSha is the value to pass as headSha to mr_merge.",
+    presentation: { label: { pending: "Reading change request", completed: "Read change request" } },
+    parameters: z.object({
+      ...targetParams,
+      number: z.number().int().min(1),
+      withDiff: z.boolean().default(false).describe("Include the full diff"),
+      comments: z.number().int().min(0).max(100).default(20),
+    }),
+    async execute(input, ctx) {
+      try {
+        const context = await toolContext(ctx);
+        const service = makeService(bb, context);
+        const detail = await service.view({
+          github: input.github,
+          gitlab: input.gitlab,
+          host: input.host,
+          number: input.number,
+          withComments: input.comments,
+          withDiff: input.withDiff,
+        });
+        return JSON.stringify(detail);
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "mr_create",
+    description:
+      "Create a GitHub pull request or GitLab merge request from the current branch. Title/body can be given or derived from the branch's commits.",
+    instructions:
+      "Commit and push before creating. For GitLab, mr_create needs `head` (the source branch) unless run from a thread whose checkout carries the branch.",
+    presentation: { label: { pending: "Creating change request", completed: "Created change request" } },
+    parameters: z.object({
+      ...targetParams,
+      title: z.string().min(1).max(1024).optional(),
+      body: z.string().max(65_536).optional(),
+      base: z.string().optional().describe("Target branch; defaults to the repository default"),
+      head: z.string().optional().describe("Source branch; required for GitLab when not in the checkout"),
+      draft: z.boolean().default(false),
+      fill: z.boolean().default(false).describe("Derive title/body from the branch's commits"),
+    }),
+    async execute(input, ctx) {
+      try {
+        const context = await toolContext(ctx);
+        const service = makeService(bb, context);
+        const summary = await service.create({
+          github: input.github,
+          gitlab: input.gitlab,
+          host: input.host,
+          title: input.title,
+          body: input.body,
+          base: input.base,
+          head: input.head,
+          draft: input.draft,
+          fill: input.fill,
+        });
+        return JSON.stringify(summary);
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "mr_comment",
+    description: "Post a comment on a GitHub pull request or GitLab merge request.",
+    presentation: { label: { pending: "Posting comment", completed: "Posted comment" } },
+    parameters: z.object({
+      ...targetParams,
+      number: z.number().int().min(1),
+      body: z.string().min(1).max(65_536),
+    }),
+    async execute(input, ctx) {
+      try {
+        const context = await toolContext(ctx);
+        const service = makeService(bb, context);
+        await service.comment({ github: input.github, gitlab: input.gitlab, host: input.host, number: input.number, body: input.body });
+        return "Comment posted.";
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "mr_review",
+    description:
+      "Submit a review verdict on a GitHub pull request or GitLab merge request: approve (with an optional note), request changes (GitLab 17.2+), or comment.",
+    instructions:
+      "mr_review may pause for the user's approval; describe what you reviewed in `body` so the verdict is legible.",
+    presentation: { label: { pending: "Submitting review", completed: "Submitted review" } },
+    parameters: z.object({
+      ...targetParams,
+      number: z.number().int().min(1),
+      verdict: z.enum(["approve", "request-changes", "comment"]),
+      body: z.string().max(65_536).optional(),
+    }),
+    async execute(input, ctx) {
+      try {
+        const context = await toolContext(ctx);
+        const service = makeService(bb, context);
+        await service.review({
+          github: input.github,
+          gitlab: input.gitlab,
+          host: input.host,
+          number: input.number,
+          verdict: input.verdict,
+          body: input.body,
+        });
+        return `Review (${input.verdict}) submitted.`;
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "mr_merge",
+    description:
+      "Merge a GitHub pull request or GitLab merge request now or by auto-merge, optionally deleting the source branch.",
+    instructions:
+      "Check CI and conflicts with mr_view first, then pass that read's headSha as `headSha` so a moved branch cannot be merged. Merging may pause for the user's approval.",
+    presentation: { label: { pending: "Merging", completed: "Merged" } },
+    parameters: z.object({
+      ...targetParams,
+      number: z.number().int().min(1),
+      method: z.enum(["merge", "squash", "rebase"]).default("merge").describe("GitLab supports merge and squash"),
+      auto: z.boolean().default(false).describe("Merge automatically when CI passes instead of now"),
+      disableAuto: z.boolean().default(false).describe("Cancel an armed auto-merge instead of merging"),
+      deleteBranch: z.boolean().default(false),
+      headSha: z.string().optional().describe("Refuse unless the head is still this commit (from mr_view)"),
+    }),
+    async execute(input, ctx) {
+      try {
+        const context = await toolContext(ctx);
+        const service = makeService(bb, context);
+        const summary = await service.merge({
+          github: input.github,
+          gitlab: input.gitlab,
+          host: input.host,
+          number: input.number,
+          method: input.method,
+          auto: input.auto,
+          disableAuto: input.disableAuto,
+          deleteBranch: input.deleteBranch,
+          expectedHeadSha: input.headSha,
+        });
+        return JSON.stringify(summary);
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "mr_tag",
+    description:
+      "Add or remove labels (tags) on a GitHub pull request or GitLab merge request. Pass the names the repository already defines.",
+    presentation: { label: { pending: "Changing labels", completed: "Changed labels" } },
+    parameters: z.object({
+      ...targetParams,
+      number: z.number().int().min(1),
+      add: z.array(z.string().min(1)).max(25).default([]),
+      remove: z.array(z.string().min(1)).max(25).default([]),
+    }),
+    async execute(input, ctx) {
+      try {
+        const context = await toolContext(ctx);
+        const service = makeService(bb, context);
+        const summary = await service.setLabels({
+          github: input.github,
+          gitlab: input.gitlab,
+          host: input.host,
+          number: input.number,
+          add: input.add,
+          remove: input.remove,
+        });
+        return JSON.stringify(summary);
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  });
+
+  bb.onDispose(() => {
+    bb.log.info("disposed");
+  });
+}
+
+/** Compact one-line summary for tool output. */
+function summaryLineShort(summary: {
+  repository: string;
+  provider: "github" | "gitlab";
+  number: number;
+  title: string;
+  state: string;
+  isDraft: boolean;
+  checksState: string | null;
+  reviewDecision: string;
+  mergeability: string;
+  headBranch: string;
+  baseBranch: string;
+}): string {
+  const ref = `${summary.repository}${summary.provider === "gitlab" ? "!" : "#"}${summary.number}`;
+  const bits = [
+    summary.state === "open" && summary.isDraft ? "draft" : summary.state,
+    summary.checksState != null && summary.checksState !== "none" ? `ci:${summary.checksState}` : null,
+    summary.reviewDecision !== "none" ? summary.reviewDecision : null,
+    summary.mergeability === "conflicting" ? "conflicts" : null,
+  ].filter((bit): bit is string => bit != null);
+  return `${ref} ${summary.title} [${bits.join(" · ")}] (${summary.headBranch} → ${summary.baseBranch})`;
+}

@@ -1,0 +1,58 @@
+// The host-side contract for running the source-control CLIs on a machine.
+//
+// The server process (where `bb mr` and agent tools execute) may be a
+// different machine from the checkout and the CLI credentials, so every
+// subprocess goes through this contract to the daemon of the right host.
+import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+
+export const EXEC_TOOLS = ["gh", "glab", "git"] as const;
+export type ExecTool = (typeof EXEC_TOOLS)[number];
+
+/** Cap on child-process output; larger output fails the call instead of clipping. */
+export const EXEC_MAX_BYTES = 16 * 1024 * 1024;
+
+export const hostContract = defineRpcContract({
+  /** Find the binary for a tool on this host: path, or null when absent. Read-only. */
+  probe: {
+    experimental_retryable: true,
+    input: z.object({ tool: z.enum(EXEC_TOOLS) }).strict(),
+    output: z
+      .object({
+        path: z.string().nullable(),
+        version: z.string().nullable(),
+      })
+      .strict(),
+  },
+  /**
+   * Run one tool invocation on this host. Exit codes are preserved; a child
+   * that never ran (missing binary, killed, resource failure) throws instead,
+   * because its result says nothing about the tool's answer.
+   */
+  exec: {
+    input: z
+      .object({
+        tool: z.enum(EXEC_TOOLS),
+        /** Explicit binary path override (plugin settings); probes when absent. */
+        pathOverride: z.string().nullable(),
+        args: z.array(z.string()).max(200),
+        cwd: z.string().nullable(),
+        /** Piped to the child's stdin; absent means an empty stdin. */
+        stdin: z.string().max(1024 * 1024).nullable(),
+        /** Extra environment for the child (e.g. GH_HOST), merged over the daemon's. */
+        env: z.record(z.string(), z.string()).nullable(),
+        /** Kill the child after this long; the call also carries its own timeout. */
+        timeoutMs: z.number().int().min(1).max(600_000),
+      })
+      .strict(),
+    output: z
+      .object({
+        exitCode: z.number().int(),
+        stdout: z.string(),
+        stderr: z.string(),
+      })
+      .strict(),
+  },
+});
+
+export type HostContract = typeof hostContract;
