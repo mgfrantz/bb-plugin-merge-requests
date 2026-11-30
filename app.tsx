@@ -11,9 +11,11 @@ import {
   Markdown,
   experimental_useAppPanel as useAppPanel,
   experimental_Diff as Diff,
+  experimental_THREAD_CONTEXT_SEGMENT_GROUPS as SEGMENT_GROUPS,
   type JsonValue,
   type PluginNavPanelProps,
   type PluginTimelineRendererProps,
+  type ExperimentalThreadContextSegmentProps,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { UiAuth, UiContract, UiDetail, UiSummary, UiTarget } from "./ui-contract.js";
@@ -55,6 +57,23 @@ function crArgs(cr: { provider: "github" | "gitlab"; repository: string }): UiTa
 
 function ref(summary: { repository: string; provider: string; number: number }): string {
   return `${summary.repository}${summary.provider === "gitlab" ? "!" : "#"}${summary.number}`;
+}
+
+/**
+ * One retry for transient network failures between the host and the source
+ * control host (the CLI itself never retries, so a stale read can never hide
+ * a mutation the agent already performed).
+ */
+async function retryTransient<T>(work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    if (!/i\/o timeout|ECONNRESET|ECONNREFUSED|dial tcp|timed out|socket hang up/i.test(message)) {
+      throw cause;
+    }
+    return await work();
+  }
 }
 
 function badge(text: string, tone: "ok" | "warn" | "bad" | "muted"): string {
@@ -116,7 +135,89 @@ export default definePluginApp((app) => {
     kind: "tool",
     component: MrToolCard,
   });
+
+  // The follow-the-agent listener lives HERE, inside the thread view, so
+  // `useAppPanel()` is the thread's own side panel and the tab opens into the
+  // sidebar. The chip doubles as a manual way back into the last announced
+  // change request.
+  app.slots.experimental_threadContextSegment({
+    id: "agent-pr",
+    title: "Merge Requests",
+    group: SEGMENT_GROUPS.git,
+    summary: AgentPrSegment,
+  });
 });
+
+interface Announce {
+  provider: "github" | "gitlab";
+  repository: string;
+  number: number;
+  ts: number;
+  threadId: string | null;
+}
+
+/** Module-level handoff: a thread segment that handled an announce sets this, so the app-wide overlay does not fall back to the full page. */
+let lastHandledAnnounce: string | null = null;
+
+function readAnnounce(payload: unknown): (Announce & { key: string }) | null {
+  if (payload === null || typeof payload !== "object") return null;
+  const event = payload as { provider?: unknown; repository?: unknown; number?: unknown; ts?: unknown; threadId?: unknown };
+  if (
+    (event.provider !== "github" && event.provider !== "gitlab") ||
+    typeof event.repository !== "string" ||
+    event.repository.length === 0 ||
+    typeof event.number !== "number" ||
+    !Number.isInteger(event.number) ||
+    event.number < 1
+  ) {
+    return null;
+  }
+  const ts = typeof event.ts === "number" ? event.ts : 0;
+  return {
+    provider: event.provider,
+    repository: event.repository,
+    number: event.number,
+    ts,
+    threadId: typeof event.threadId === "string" ? event.threadId : null,
+    key: `${event.repository}/${event.number}/${ts}`,
+  };
+}
+
+/** The context-row chip: follows the agent's announced change request and opens the panel tab. */
+function AgentPrSegment(props: ExperimentalThreadContextSegmentProps) {
+  const panel = useAppPanel();
+  const [last, setLast] = useState<Announce | null>(null);
+  const open = (announce: Announce) => {
+    const ref = `${announce.repository}${announce.provider === "gitlab" ? "!" : "#"}${announce.number}`;
+    panel.openTab({
+      tab: { id: PANEL_ID, context: { kind: "thread" }, availability: "action" },
+      params: { provider: announce.provider, repository: announce.repository, number: announce.number } as unknown as JsonValue,
+      title: ref,
+    });
+  };
+  useRealtime("merge-requests-open", (payload) => {
+    const announce = readAnnounce(payload);
+    if (announce == null) return;
+    if (announce.threadId != null && announce.threadId !== props.threadId) return;
+    setLast(announce);
+    lastHandledAnnounce = announce.key;
+    open(announce);
+  });
+  const label = last != null ? `${last.repository}${last.provider === "gitlab" ? "!" : "#"}${last.number}` : "MR";
+  return (
+    <button
+      type="button"
+      className="max-w-40 truncate rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-600 hover:bg-neutral-200 dark:bg-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-700"
+      title={last != null ? `Open ${label} in the Merge Requests panel` : "Open the Merge Requests panel"}
+      onClick={() => {
+        if (last != null) open(last);
+        else panel.openTab({ tab: { id: PANEL_ID, context: { kind: "thread" }, availability: "action" }, title: "Merge Requests" });
+      }}
+    >
+      {label}
+    </button>
+  );
+}
 
 interface CrPreset {
   provider: "github" | "gitlab";
@@ -226,43 +327,36 @@ function CrCard({ card }: { card: CrCardData }) {
   );
 }
 
-/** Opens the panel tab for a change request an agent announced. */
+/** Last-resort announce handling for surfaces with no thread segment mounted. */
 function FollowAgent() {
   const panel = useAppPanel();
   const navigate = useBbNavigate();
   useRealtime("merge-requests-open", (payload) => {
-    if (payload === null || typeof payload !== "object") return;
-    const event = payload as { provider?: unknown; repository?: unknown; number?: unknown };
-    if (
-      typeof event.repository !== "string" ||
-      event.repository.length === 0 ||
-      typeof event.number !== "number" ||
-      !Number.isInteger(event.number) ||
-      event.number < 1
-    ) {
-      return;
-    }
-    const preset: CrPreset = {
-      provider: event.provider === "gitlab" ? "gitlab" : "github",
-      repository: event.repository,
-      number: event.number,
-    };
-    const ref = `${preset.repository}${preset.provider === "gitlab" ? "!" : "#"}${preset.number}`;
-    // First: the side-panel tab of the surface this overlay renders in.
-    const opened = panel.openTab({
-      tab: { id: PANEL_ID, context: { kind: "thread" }, availability: "action" },
-      params: preset as unknown as JsonValue,
-      title: ref,
-    });
-    if (opened) {
-      toast(`Opened ${ref} in the panel`);
-      return;
-    }
-    // Declined (no side panel here): the full panel page always exists.
-    navigate.toPluginPanel("mr", {
-      subPath: `open/${preset.provider}/${preset.repository}/${preset.number}`,
-    });
-    toast(`Opened ${ref} in the Merge Requests page`);
+    const announce = readAnnounce(payload);
+    if (announce == null) return;
+    const key = announce.key;
+    // A thread context segment (inside the thread view) opens the side-panel
+    // tab and marks the announce handled; give it a beat to do so.
+    setTimeout(() => {
+      if (lastHandledAnnounce === key) return;
+      const ref = `${announce.repository}${announce.provider === "gitlab" ? "!" : "#"}${announce.number}`;
+      const opened = panel.openTab({
+        tab: { id: PANEL_ID, context: { kind: "thread" }, availability: "action" },
+        params: { provider: announce.provider, repository: announce.repository, number: announce.number } as unknown as JsonValue,
+        title: ref,
+      });
+      if (opened) {
+        lastHandledAnnounce = key;
+        toast(`Opened ${ref} in the panel`);
+        return;
+      }
+      // Declined (no side panel here): the full panel page always exists.
+      navigate.toPluginPanel("mr", {
+        subPath: `open/${announce.provider}/${announce.repository}/${announce.number}`,
+      });
+      lastHandledAnnounce = key;
+      toast(`Opened ${ref} in the Merge Requests page`);
+    }, 400);
   });
   return null;
 }
@@ -343,11 +437,13 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
     }
     setError(null);
     try {
-      const result = await rpc.call("list", {
-        ...targetOf(selection),
-        state,
-        limit: 30,
-      });
+      const result = await retryTransient(() =>
+        rpc.call("list", {
+          ...targetOf(selection),
+          state,
+          limit: 30,
+        }),
+      );
       setRows(result.rows);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -366,12 +462,14 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
     async (number: number, withDiff: boolean) => {
       setError(null);
       try {
-        const result = await rpc.call("view", {
-          ...targetOf(selection),
-          number,
-          withDiff,
-          comments: 20,
-        });
+        const result = await retryTransient(() =>
+          rpc.call("view", {
+            ...targetOf(selection),
+            number,
+            withDiff,
+            comments: 20,
+          }),
+        );
         setDetail(result.detail);
       } catch (cause) {
         setDetail(null);

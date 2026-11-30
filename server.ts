@@ -109,6 +109,7 @@ export function announceChangeRequest(
     repository: candidate.repository,
     number: candidate.number,
     threadId: threadId ?? null,
+    ts: Date.now(),
   });
 }
 
