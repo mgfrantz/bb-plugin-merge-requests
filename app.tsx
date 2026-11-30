@@ -104,7 +104,7 @@ function Panel() {
 
   const loadStatus = useCallback(async () => {
     try {
-      setAuths((await rpc.call("status", {})).auths);
+      setAuths((await rpc.call("status", null)).auths);
     } catch {
       setAuths(null);
     }

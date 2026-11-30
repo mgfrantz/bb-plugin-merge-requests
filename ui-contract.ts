@@ -84,7 +84,8 @@ const listInput = targetSchema.extend({
 export const uiContract = defineRpcContract({
   status: {
     experimental_retryable: true,
-    input: z.strictObject({}),
+    /** The panel passes an empty object; bare CLI callers pass no body at all. */
+    input: z.union([z.strictObject({}), z.null()]),
     output: z.object({ auths: z.array(authSchema) }),
   },
   list: {
