@@ -722,7 +722,7 @@ function DetailView(props: {
   const isOpen = detail.state === "open";
 
   return (
-    <div className="flex h-full flex-col gap-2">
+    <div className="flex flex-col gap-2">
       <div className="flex items-center gap-2">
         <button
           type="button"
@@ -781,7 +781,7 @@ function DetailView(props: {
         ))}
       </div>
 
-      <div className="min-h-0 flex-1">
+      <div className="flex flex-col gap-2">
         {tab === "summary" && (
           <SummaryTab detail={detail} busy={props.busy} act={act} />
         )}
@@ -1028,7 +1028,7 @@ function StatPill(props: { label: string; value: number | null; tone: "add" | "d
 function SummaryTab(props: { detail: UiDetail; busy: boolean; act: (work: (rpc: Client) => Promise<string>) => Promise<void> }) {
   const { detail } = props;
   return (
-    <div className="flex flex-col gap-3 overflow-y-auto pb-2 text-xs">
+    <div className="flex flex-col gap-3 pb-2 text-xs">
       {detail.body.length > 0 && (
         <div className="rounded border border-neutral-200 p-2 dark:border-neutral-800">
           <Markdown content={detail.body} />
@@ -1071,7 +1071,7 @@ function ChecksTab(props: { detail: UiDetail }) {
     return <p className="p-2 text-xs text-neutral-500">No CI reported for this change.</p>;
   }
   return (
-    <ul className="flex flex-col gap-0.5 overflow-y-auto pb-2 text-[11px]">
+    <ul className="flex flex-col gap-0.5 pb-2 text-[11px]">
       {detail.checks.map((check) => (
         <li key={`${check.name}:${check.url ?? ""}`} className="flex items-center gap-1.5 rounded px-1 py-0.5 hover:bg-neutral-100 dark:hover:bg-neutral-900">
           <span
@@ -1227,7 +1227,7 @@ function FilesTab(props: { detail: UiDetail; onRequestDiff: () => void }) {
   }
   if (index < 0) {
     return (
-      <ul className="flex flex-col overflow-y-auto pb-2 text-xs">
+      <ul className="flex max-h-[55vh] flex-col overflow-y-auto pb-2 text-xs">
         {files.map((file, i) => {
           const { base, dir } = splitPath(file.path);
           return (
@@ -1296,7 +1296,7 @@ function FilesTab(props: { detail: UiDetail; onRequestDiff: () => void }) {
         </button>
         <span className="min-w-0 flex-1 truncate text-right font-mono text-[10px] text-neutral-400">{file.path}</span>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto rounded border border-neutral-200 dark:border-neutral-800">
+      <div className="max-h-[65vh] overflow-y-auto rounded border border-neutral-200 dark:border-neutral-800">
         {file.binary ? (
           <p className="p-2 text-neutral-500">Binary file not shown.</p>
         ) : (
