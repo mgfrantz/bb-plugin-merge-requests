@@ -61,3 +61,5 @@ something a host cannot do is a clean error, never a wrong action.
 npm install --include=dev
 bb plugin build
 ```
+
+<!-- smoke-test-marker -->
