@@ -9,6 +9,7 @@ import { z } from "zod";
 import { detailText, resultText, statusText, summariesText } from "./src/format.js";
 import { MrError } from "./src/errors.js";
 import { MrService } from "./src/service.js";
+import { uiContract } from "./ui-contract.js";
 
 type RepoOptions = {
   github: { type: "string"; description: string };
@@ -818,6 +819,112 @@ export default async function plugin(bb: BbPluginApi) {
       } catch (error) {
         return toolError(error);
       }
+    },
+  });
+
+  // ---------------------------------------------------------------------------
+  // The side panel's RPC: the same service, always with an explicit target and
+  // no checkout cwd (the panel names the repository directly).
+  // ---------------------------------------------------------------------------
+  bb.rpc.register(uiContract, {
+    status: async () => {
+      const service = makeService(bb, { threadId: null, cwd: null, paths: await cliPaths() });
+      return { auths: await service.status() };
+    },
+    list: async (input) => {
+      const service = makeService(bb, { threadId: null, cwd: null, paths: await cliPaths() });
+      const rows = await service.list({
+        github: input.github,
+        gitlab: input.gitlab,
+        host: input.host,
+        state: input.state,
+        author: input.author,
+        labels: input.labels,
+        limit: input.limit,
+      });
+      return { rows };
+    },
+    view: async (input) => {
+      const service = makeService(bb, { threadId: null, cwd: null, paths: await cliPaths() });
+      try {
+        const detail = await service.view({
+          github: input.github,
+          gitlab: input.gitlab,
+          host: input.host,
+          number: input.number,
+          withComments: input.comments,
+          withDiff: input.withDiff,
+        });
+        return { detail };
+      } catch (error) {
+        if (error instanceof MrError && error.code === "not-found") return { detail: null };
+        throw error;
+      }
+    },
+    labels: async (input) => {
+      const service = makeService(bb, { threadId: null, cwd: null, paths: await cliPaths() });
+      return { labels: await service.repoLabels({ github: input.github, gitlab: input.gitlab, host: input.host }) };
+    },
+    comment: async (input) => {
+      const service = makeService(bb, { threadId: null, cwd: null, paths: await cliPaths() });
+      await service.comment({
+        github: input.github,
+        gitlab: input.gitlab,
+        host: input.host,
+        number: input.number,
+        body: input.body,
+      });
+      return { done: true };
+    },
+    review: async (input) => {
+      const service = makeService(bb, { threadId: null, cwd: null, paths: await cliPaths() });
+      await service.review({
+        github: input.github,
+        gitlab: input.gitlab,
+        host: input.host,
+        number: input.number,
+        verdict: input.verdict,
+        body: input.body,
+      });
+      return { done: true };
+    },
+    merge: async (input) => {
+      const service = makeService(bb, { threadId: null, cwd: null, paths: await cliPaths() });
+      const summary = await service.merge({
+        github: input.github,
+        gitlab: input.gitlab,
+        host: input.host,
+        number: input.number,
+        method: input.method,
+        auto: input.auto,
+        disableAuto: input.disableAuto,
+        deleteBranch: input.deleteBranch,
+        expectedHeadSha: input.expectedHeadSha,
+      });
+      return { summary };
+    },
+    setState: async (input) => {
+      const service = makeService(bb, { threadId: null, cwd: null, paths: await cliPaths() });
+      const summary = await service.setState({
+        github: input.github,
+        gitlab: input.gitlab,
+        host: input.host,
+        number: input.number,
+        action: input.action,
+      });
+      return { summary };
+    },
+    setLabels: async (input) => {
+      const service = makeService(bb, { threadId: null, cwd: null, paths: await cliPaths() });
+      const summary = await service.setLabels({
+        github: input.github,
+        gitlab: input.gitlab,
+        host: input.host,
+        number: input.number,
+        add: input.add,
+        remove: input.remove,
+      });
+      return { summary };
     },
   });
 

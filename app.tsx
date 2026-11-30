@@ -1,0 +1,684 @@
+// The Merge Requests side panel: pick a repository, browse open/closed/merged
+// change requests, and act on one — comment, review, merge (with auto-merge),
+// label, close/reopen. All work happens through the plugin's server entry;
+// the panel holds no credentials.
+import { useCallback, useEffect, useState } from "react";
+import {
+  definePluginApp,
+  useRpc,
+  Markdown,
+} from "@get-bb/plugin-sdk/app";
+import { toast } from "sonner";
+import type { UiAuth, UiContract, UiDetail, UiSummary, UiTarget } from "./ui-contract.js";
+
+type Client = ReturnType<typeof useRpc<UiContract>>;
+
+const PANEL_ID = "merge-requests";
+const STORE_KEY = "bb-plugin-merge-requests:target";
+
+function loadTarget(): { provider: "github" | "gitlab"; repository: string } {
+  try {
+    const raw = localStorage.getItem(STORE_KEY);
+    if (raw != null) {
+      const parsed = JSON.parse(raw) as { provider?: string; repository?: string };
+      if (parsed.repository != null && parsed.repository.length > 0) {
+        return {
+          provider: parsed.provider === "gitlab" ? "gitlab" : "github",
+          repository: parsed.repository,
+        };
+      }
+    }
+  } catch {
+    // Corrupt or missing local state: fall through to defaults.
+  }
+  return { provider: "github", repository: "" };
+}
+
+function targetOf(selection: { provider: "github" | "gitlab"; repository: string }): UiTarget {
+  const repository = selection.repository.trim();
+  return selection.provider === "github"
+    ? { github: repository.length > 0 ? repository : undefined }
+    : { gitlab: repository.length > 0 ? repository : undefined };
+}
+
+function ref(summary: { repository: string; provider: string; number: number }): string {
+  return `${summary.repository}${summary.provider === "gitlab" ? "!" : "#"}${summary.number}`;
+}
+
+function badge(text: string, tone: "ok" | "warn" | "bad" | "muted"): string {
+  const tones = {
+    ok: "border-emerald-500/40 text-emerald-600 dark:text-emerald-400",
+    warn: "border-amber-500/40 text-amber-600 dark:text-amber-400",
+    bad: "border-red-500/40 text-red-600 dark:text-red-400",
+    muted: "border-neutral-500/30 text-neutral-500",
+  } as const;
+  return `inline-block rounded border px-1.5 py-0.5 text-[10px] leading-none ${tones[tone]}`;
+}
+
+function ciBadge(state: UiSummary["checksState"]): string | null {
+  if (state == null || state === "none") return null;
+  const text = { passing: "ci ✓", pending: "ci …", failing: "ci ✗", none: "" }[state];
+  return badge(text, state === "passing" ? "ok" : state === "failing" ? "bad" : "warn");
+}
+
+export default definePluginApp((app) => {
+  app.slots.navPanel({
+    id: PANEL_ID,
+    title: "Merge Requests",
+    icon: "GitMerge",
+    path: "mr",
+    component: Panel,
+  });
+});
+
+function Panel() {
+  const rpc = useRpc<UiContract>();
+  const [selection, setSelection] = useState(loadTarget);
+  const [repositoryDraft, setRepositoryDraft] = useState(selection.repository);
+  const [state, setState] = useState<"open" | "closed" | "merged" | "all">("open");
+  const [rows, setRows] = useState<UiSummary[] | null>(null);
+  const [auths, setAuths] = useState<UiAuth[] | null>(null);
+  const [selected, setSelected] = useState<number | null>(null);
+  const [detail, setDetail] = useState<UiDetail | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [showDiff, setShowDiff] = useState(false);
+
+  const loadList = useCallback(async () => {
+    if (selection.repository.trim().length === 0) {
+      setRows(null);
+      return;
+    }
+    setError(null);
+    try {
+      const result = await rpc.call("list", {
+        ...targetOf(selection),
+        state,
+        limit: 30,
+      });
+      setRows(result.rows);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }
+  }, [rpc, selection, state]);
+
+  const loadStatus = useCallback(async () => {
+    try {
+      setAuths((await rpc.call("status", {})).auths);
+    } catch {
+      setAuths(null);
+    }
+  }, [rpc]);
+
+  const loadDetail = useCallback(
+    async (number: number, withDiff: boolean) => {
+      setError(null);
+      try {
+        const result = await rpc.call("view", {
+          ...targetOf(selection),
+          number,
+          withDiff,
+          comments: 20,
+        });
+        setDetail(result.detail);
+      } catch (cause) {
+        setDetail(null);
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
+    },
+    [rpc, selection],
+  );
+
+  useEffect(() => {
+    void loadStatus();
+  }, [loadStatus]);
+
+  useEffect(() => {
+    void loadList();
+  }, [loadList]);
+
+  useEffect(() => {
+    if (selected != null) void loadDetail(selected, showDiff);
+  }, [selected, showDiff, loadDetail]);
+
+  const applyTarget = () => {
+    const repository = repositoryDraft.trim().replace(/\.git$/, "");
+    const next = { provider: selection.provider, repository };
+    localStorage.setItem(STORE_KEY, JSON.stringify(next));
+    setSelection(next);
+    setSelected(null);
+    setDetail(null);
+  };
+
+  /** One mutation at a time; every action refreshes the open views. */
+  const act = async (work: (rpc: Client) => Promise<string>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const message = await work(rpc);
+      toast(message);
+      if (selected != null) await loadDetail(selected, showDiff);
+      await loadList();
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      setError(message);
+      toast.error(message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const disabled = busy || detail === null;
+
+  return (
+    <div className="flex h-full flex-col gap-3 overflow-y-auto p-4 text-sm">
+      <header className="flex flex-col gap-2">
+        <div className="flex items-center gap-2">
+          <select
+            aria-label="Host provider"
+            className="rounded border border-neutral-300 bg-transparent px-1.5 py-1 text-xs dark:border-neutral-700"
+            value={selection.provider}
+            onChange={(event) =>
+              setSelection({ provider: event.target.value === "gitlab" ? "gitlab" : "github", repository: repositoryDraft })
+            }
+          >
+            <option value="github">GitHub</option>
+            <option value="gitlab">GitLab</option>
+          </select>
+          <input
+            aria-label="Repository"
+            placeholder={selection.provider === "github" ? "owner/name" : "group/project"}
+            className="min-w-0 flex-1 rounded border border-neutral-300 bg-transparent px-2 py-1 text-xs dark:border-neutral-700"
+            value={repositoryDraft}
+            onChange={(event) => setRepositoryDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") applyTarget();
+            }}
+          />
+          <button
+            type="button"
+            className="rounded bg-neutral-800 px-2 py-1 text-xs text-white dark:bg-neutral-200 dark:text-black"
+            onClick={applyTarget}
+          >
+            Load
+          </button>
+        </div>
+        <div className="flex items-center gap-1">
+          {(["open", "closed", "merged", "all"] as const).map((option) => (
+            <button
+              key={option}
+              type="button"
+              className={`rounded px-2 py-1 text-xs ${
+                state === option
+                  ? "bg-neutral-800 text-white dark:bg-neutral-200 dark:text-black"
+                  : "text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100"
+              }`}
+              onClick={() => setState(option)}
+            >
+              {option}
+            </button>
+          ))}
+          <span className="ml-auto text-[10px] text-neutral-400">
+            {auths
+              ? auths
+                  .map((auth) => `${auth.tool}: ${auth.installed ? "ready" : "missing"}`)
+                  .join(" · ")
+              : ""}
+          </span>
+        </div>
+      </header>
+
+      {error != null && (
+        <div className="rounded border border-red-500/40 bg-red-500/5 px-2 py-1.5 text-xs text-red-600 dark:text-red-400">
+          {error}
+        </div>
+      )}
+
+      {selection.repository.trim().length === 0 ? (
+        <p className="text-xs text-neutral-500">
+          Enter a repository above — GitHub as <code>owner/name</code>, GitLab as{" "}
+          <code>group/project</code>. The choice is remembered on this device.
+        </p>
+      ) : detail === null ? (
+        rows === null ? (
+          <p className="text-xs text-neutral-500">Loading…</p>
+        ) : rows.length === 0 ? (
+          <p className="text-xs text-neutral-500">Nothing matches.</p>
+        ) : (
+          <ul className="flex flex-col divide-y divide-neutral-200 dark:divide-neutral-800">
+            {rows.map((row) => (
+              <li key={row.number}>
+                <button
+                  type="button"
+                  className="w-full px-1 py-2 text-left hover:bg-neutral-100 dark:hover:bg-neutral-900"
+                  onClick={() => setSelected(row.number)}
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono text-xs text-neutral-500">{ref(row)}</span>
+                    <span className="text-xs font-medium">{row.title}</span>
+                    {row.isDraft && badge("draft", "muted")}
+                    {ciBadge(row.checksState)}
+                    {row.reviewDecision === "approved" && badge("approved", "ok")}
+                    {row.reviewDecision === "changes-requested" && badge("changes requested", "bad")}
+                    {row.reviewDecision === "review-required" && badge("review required", "warn")}
+                    {row.mergeability === "conflicting" && badge("conflicts", "bad")}
+                    {row.autoMerge === true && badge("auto-merge", "ok")}
+                    {row.labels.map((label) => (
+                      <span key={label.name} className={badge(label.name, "muted")} />
+                    ))}
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-neutral-400">
+                    {row.headBranch} → {row.baseBranch} · {row.author ?? "unknown"}
+                  </div>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )
+      ) : (
+        <DetailView
+          detail={detail}
+          busy={busy}
+          disabled={disabled}
+          showDiff={showDiff}
+          onToggleDiff={() => setShowDiff((value) => !value)}
+          onBack={() => {
+            setSelected(null);
+            setDetail(null);
+          }}
+          act={act}
+        />
+      )}
+    </div>
+  );
+}
+
+function DetailView(props: {
+  detail: UiDetail;
+  busy: boolean;
+  disabled: boolean;
+  showDiff: boolean;
+  onToggleDiff: () => void;
+  onBack: () => void;
+  act: (work: (rpc: Client) => Promise<string>) => Promise<void>;
+}) {
+  const { detail, act } = props;
+  const [commentDraft, setCommentDraft] = useState("");
+  const [labelDraft, setLabelDraft] = useState("");
+  const [mergeMethod, setMergeMethod] = useState<"merge" | "squash" | "rebase">("merge");
+  const [autoMerge, setAutoMerge] = useState(false);
+  const [deleteBranch, setDeleteBranch] = useState(false);
+
+  const isGithub = detail.provider === "github";
+  const isOpen = detail.state === "open";
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          className="rounded border border-neutral-300 px-2 py-0.5 text-xs dark:border-neutral-700"
+          onClick={props.onBack}
+        >
+          ← List
+        </button>
+        <span className="font-mono text-xs text-neutral-500">{ref(detail)}</span>
+      </div>
+      <div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-sm font-medium">{detail.title}</span>
+          {badge(detail.isDraft ? "draft" : detail.state, detail.state === "open" ? "ok" : "muted")}
+          {ciBadge(detail.checksState)}
+          {detail.reviewDecision === "approved" && badge(`approved ${detail.approvedBy.join(", ")}`.trim(), "ok")}
+          {detail.reviewDecision === "changes-requested" && badge("changes requested", "bad")}
+          {detail.mergeability === "conflicting" && badge("conflicts", "bad")}
+          {detail.autoMerge === true && badge("auto-merge armed", "ok")}
+        </div>
+        <div className="mt-0.5 text-[10px] text-neutral-400">
+          {detail.headBranch} → {detail.baseBranch}
+          {detail.headSha != null ? ` · ${detail.headSha.slice(0, 10)}` : ""} · {detail.author ?? "unknown"}
+          {detail.additions != null && detail.deletions != null
+            ? ` · +${detail.additions} −${detail.deletions}`
+            : ""}
+          {detail.changedFiles != null ? ` · ${detail.changedFiles} files` : ""}
+          {" · "}
+          <a className="underline" href={detail.url} target="_blank" rel="noreferrer">
+            open on host
+          </a>
+        </div>
+      </div>
+
+      {detail.body.length > 0 && (
+        <div className="rounded border border-neutral-200 p-2 text-xs dark:border-neutral-800">
+          <Markdown content={detail.body} />
+        </div>
+      )}
+
+      {detail.checks.length > 0 && (
+        <section>
+          <h3 className="text-xs font-semibold">CI checks</h3>
+          <ul className="mt-1 flex flex-col gap-0.5 text-[11px]">
+            {detail.checks.map((check) => (
+              <li key={`${check.name}:${check.url ?? ""}`} className="flex items-center gap-1.5">
+                <span>{check.state === "success" ? "✓" : check.state === "failure" ? "✗" : check.state === "pending" ? "…" : "·"}</span>
+                {check.url != null ? (
+                  <a className="underline" href={check.url} target="_blank" rel="noreferrer">
+                    {check.name}
+                  </a>
+                ) : (
+                  <span>{check.name}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {detail.labels.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1">
+          {detail.labels.map((label) => (
+            <button
+              key={label.name}
+              type="button"
+              className={badge(`✕ ${label.name}`, "muted")}
+              title={`Remove label ${label.name}`}
+              disabled={props.disabled}
+              onClick={() =>
+                void act(async (rpc) => {
+                  await rpc.call("setLabels", {
+                    github: isGithub ? detail.repository : undefined,
+                    gitlab: !isGithub ? detail.repository : undefined,
+                    number: detail.number,
+                    add: [],
+                    remove: [label.name],
+                  });
+                  return `Removed ${label.name}`;
+                })
+              }
+            />
+          ))}
+        </div>
+      )}
+
+      <section className="flex flex-col gap-1">
+        <h3 className="text-xs font-semibold">Comment</h3>
+        <textarea
+          aria-label="Comment text"
+          rows={2}
+          className="rounded border border-neutral-300 bg-transparent px-2 py-1 text-xs dark:border-neutral-700"
+          value={commentDraft}
+          onChange={(event) => setCommentDraft(event.target.value)}
+        />
+        <div className="flex gap-1.5">
+          <button
+            type="button"
+            className="rounded border border-neutral-300 px-2 py-1 text-xs disabled:opacity-50 dark:border-neutral-700"
+            disabled={props.busy || commentDraft.trim().length === 0}
+            onClick={() =>
+              void act(async (rpc) => {
+                await rpc.call("comment", {
+                  github: isGithub ? detail.repository : undefined,
+                  gitlab: !isGithub ? detail.repository : undefined,
+                  number: detail.number,
+                  body: commentDraft.trim(),
+                });
+                setCommentDraft("");
+                return "Comment posted.";
+              })
+            }
+          >
+            Comment
+          </button>
+          <button
+            type="button"
+            className="rounded border border-emerald-500/50 px-2 py-1 text-xs text-emerald-600 disabled:opacity-50 dark:text-emerald-400"
+            disabled={props.busy || !isOpen}
+            title={isGithub ? "Approve with an optional note" : "Approve (a note is posted as a comment)"}
+            onClick={() =>
+              void act(async (rpc) => {
+                await rpc.call("review", {
+                  github: isGithub ? detail.repository : undefined,
+                  gitlab: !isGithub ? detail.repository : undefined,
+                  number: detail.number,
+                  verdict: "approve",
+                  body: commentDraft.trim().length > 0 ? commentDraft.trim() : undefined,
+                });
+                setCommentDraft("");
+                return "Approval submitted.";
+              })
+            }
+          >
+            Approve
+          </button>
+          <button
+            type="button"
+            className="rounded border border-red-500/50 px-2 py-1 text-xs text-red-600 disabled:opacity-50 dark:text-red-400"
+            disabled={props.busy || commentDraft.trim().length === 0}
+            title="Request changes; needs text"
+            onClick={() =>
+              void act(async (rpc) => {
+                await rpc.call("review", {
+                  github: isGithub ? detail.repository : undefined,
+                  gitlab: !isGithub ? detail.repository : undefined,
+                  number: detail.number,
+                  verdict: "request-changes",
+                  body: commentDraft.trim(),
+                });
+                setCommentDraft("");
+                return "Changes requested.";
+              })
+            }
+          >
+            Request changes
+          </button>
+        </div>
+      </section>
+
+      <section className="flex flex-col gap-1">
+        <h3 className="text-xs font-semibold">Labels</h3>
+        <div className="flex gap-1.5">
+          <input
+            aria-label="Label names, comma separated"
+            placeholder="bug, help wanted"
+            className="min-w-0 flex-1 rounded border border-neutral-300 bg-transparent px-2 py-1 text-xs dark:border-neutral-700"
+            value={labelDraft}
+            onChange={(event) => setLabelDraft(event.target.value)}
+          />
+          <button
+            type="button"
+            className="rounded border border-neutral-300 px-2 py-1 text-xs disabled:opacity-50 dark:border-neutral-700"
+            disabled={props.busy || labelDraft.trim().length === 0}
+            onClick={() =>
+              void act(async (rpc) => {
+                await rpc.call("setLabels", {
+                  github: isGithub ? detail.repository : undefined,
+                  gitlab: !isGithub ? detail.repository : undefined,
+                  number: detail.number,
+                  add: labelDraft.split(",").map((name) => name.trim()).filter((name) => name.length > 0),
+                  remove: [],
+                });
+                setLabelDraft("");
+                return "Labels added.";
+              })
+            }
+          >
+            Add
+          </button>
+        </div>
+      </section>
+
+      {isOpen && (
+        <section className="flex flex-col gap-1">
+          <h3 className="text-xs font-semibold">Merge</h3>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <select
+              aria-label="Merge method"
+              className="rounded border border-neutral-300 bg-transparent px-1.5 py-1 text-xs dark:border-neutral-700"
+              value={mergeMethod}
+              onChange={(event) => setMergeMethod(event.target.value as typeof mergeMethod)}
+            >
+              <option value="merge">merge</option>
+              <option value="squash">squash</option>
+              {isGithub && <option value="rebase">rebase</option>}
+            </select>
+            <label className="flex items-center gap-1">
+              <input type="checkbox" checked={autoMerge} onChange={(event) => setAutoMerge(event.target.checked)} />
+              auto (when CI passes)
+            </label>
+            <label className="flex items-center gap-1">
+              <input type="checkbox" checked={deleteBranch} onChange={(event) => setDeleteBranch(event.target.checked)} />
+              delete branch
+            </label>
+          </div>
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              className="rounded bg-neutral-800 px-2 py-1 text-xs text-white disabled:opacity-50 dark:bg-neutral-200 dark:text-black"
+              disabled={props.busy}
+              title={
+                detail.headSha != null
+                  ? `Merges only if the head is still ${detail.headSha.slice(0, 10)}`
+                  : "Merges without a head guard (none reported)"
+              }
+              onClick={() =>
+                void act(async (rpc) => {
+                  const summary = await rpc.call("merge", {
+                    github: isGithub ? detail.repository : undefined,
+                    gitlab: !isGithub ? detail.repository : undefined,
+                    number: detail.number,
+                    method: mergeMethod,
+                    auto: autoMerge,
+                    disableAuto: false,
+                    deleteBranch,
+                    expectedHeadSha: detail.headSha ?? undefined,
+                  });
+                  return summary.summary.state === "merged" ? "Merged." : "Auto-merge armed.";
+                })
+              }
+            >
+              {autoMerge ? "Arm auto-merge" : "Merge now"}
+            </button>
+            <button
+              type="button"
+              className="rounded border border-neutral-300 px-2 py-1 text-xs disabled:opacity-50 dark:border-neutral-700"
+              disabled={props.busy}
+              onClick={() =>
+                void act(async (rpc) => {
+                  await rpc.call("setState", {
+                    github: isGithub ? detail.repository : undefined,
+                    gitlab: !isGithub ? detail.repository : undefined,
+                    number: detail.number,
+                    action: "close",
+                  });
+                  return "Closed.";
+                })
+              }
+            >
+              Close
+            </button>
+            {!detail.isDraft && (
+              <button
+                type="button"
+                className="rounded border border-neutral-300 px-2 py-1 text-xs disabled:opacity-50 dark:border-neutral-700"
+                disabled={props.busy}
+                onClick={() =>
+                  void act(async (rpc) => {
+                    await rpc.call("setState", {
+                      github: isGithub ? detail.repository : undefined,
+                      gitlab: !isGithub ? detail.repository : undefined,
+                      number: detail.number,
+                      action: "draft",
+                    });
+                    return "Marked as draft.";
+                  })
+                }
+              >
+                Draft
+              </button>
+            )}
+            {detail.isDraft && (
+              <button
+                type="button"
+                className="rounded border border-neutral-300 px-2 py-1 text-xs disabled:opacity-50 dark:border-neutral-700"
+                disabled={props.busy}
+                onClick={() =>
+                  void act(async (rpc) => {
+                    await rpc.call("setState", {
+                      github: isGithub ? detail.repository : undefined,
+                      gitlab: !isGithub ? detail.repository : undefined,
+                      number: detail.number,
+                      action: "ready",
+                    });
+                    return "Marked ready.";
+                  })
+                }
+              >
+                Ready
+              </button>
+            )}
+          </div>
+        </section>
+      )}
+
+      {detail.state !== "open" && (
+        <button
+          type="button"
+          className="self-start rounded border border-neutral-300 px-2 py-1 text-xs disabled:opacity-50 dark:border-neutral-700"
+          disabled={props.busy}
+          onClick={() =>
+            void act(async (rpc) => {
+              await rpc.call("setState", {
+                github: isGithub ? detail.repository : undefined,
+                gitlab: !isGithub ? detail.repository : undefined,
+                number: detail.number,
+                action: "reopen",
+              });
+              return "Reopened.";
+            })
+          }
+        >
+          Reopen
+        </button>
+      )}
+
+      <section>
+        <h3 className="text-xs font-semibold">
+          Comments {detail.commentsTruncated ? "(first 20)" : ""}
+        </h3>
+        <ul className="mt-1 flex flex-col gap-2 text-[11px]">
+          {detail.comments.length === 0 && <li className="text-neutral-400">None.</li>}
+          {detail.comments.map((comment, index) => (
+            <li key={`${comment.createdAt}:${index}`} className="rounded border border-neutral-200 p-1.5 dark:border-neutral-800">
+              <div className="text-[10px] text-neutral-400">
+                {comment.author ?? "unknown"} · {comment.createdAt.slice(0, 10)}
+              </div>
+              <div className="mt-0.5 whitespace-pre-wrap">{comment.body}</div>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          className="rounded border border-neutral-300 px-2 py-1 text-xs dark:border-neutral-700"
+          onClick={props.onToggleDiff}
+        >
+          {props.showDiff ? "Hide diff" : "Show diff"}
+        </button>
+        {detail.pipelineUrl != null && (
+          <a className="text-xs underline" href={detail.pipelineUrl} target="_blank" rel="noreferrer">
+            pipeline
+          </a>
+        )}
+      </div>
+      {props.showDiff && (
+        <pre className="overflow-x-auto rounded bg-neutral-100 p-2 text-[10px] leading-snug dark:bg-neutral-900">
+          {detail.diff == null || detail.diff.length === 0
+            ? "(no diff reported)"
+            : detail.diff + (detail.diffTruncated ? "\n… truncated — open on host for the rest" : "")}
+        </pre>
+      )}
+    </div>
+  );
+}

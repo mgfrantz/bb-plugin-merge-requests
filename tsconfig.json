@@ -4,8 +4,11 @@
     "target": "ES2024",
     "module": "ESNext",
     "moduleResolution": "bundler",
+    "jsx": "react-jsx",
     "lib": [
-      "ES2024"
+      "ES2024",
+      "DOM",
+      "DOM.Iterable"
     ],
     "types": [
       "node"
@@ -17,6 +20,8 @@
     "contract.ts",
     "host.ts",
     "server.ts",
+    "ui-contract.ts",
+    "app.tsx",
     "src"
   ]
 }

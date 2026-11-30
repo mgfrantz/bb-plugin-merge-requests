@@ -60,10 +60,10 @@ export interface CrSummary {
   readonly additions: number | null;
   readonly deletions: number | null;
   readonly changedFiles: number | null;
-  readonly labels: readonly CrLabel[];
+  readonly labels: CrLabel[];
   readonly reviewDecision: CrReviewDecision;
   /** GitLab approvals received, when the host reports them. */
-  readonly approvedBy: readonly string[];
+  readonly approvedBy: string[];
   readonly checksState: CrChecksState | null;
   readonly mergeability: CrMergeability;
   readonly autoMerge: boolean | null;
@@ -72,18 +72,18 @@ export interface CrSummary {
 
 export interface CrDetail extends CrSummary {
   readonly body: string;
-  readonly reviewers: readonly string[];
-  readonly assignees: readonly string[];
-  readonly comments: readonly CrComment[];
+  readonly reviewers: string[];
+  readonly assignees: string[];
+  readonly comments: CrComment[];
   readonly commentsTruncated: boolean;
-  readonly checks: readonly CrCheck[];
+  readonly checks: CrCheck[];
   readonly diff: string | null;
   readonly diffTruncated: boolean;
 }
 
 /** What each provider can do; the CLI and tools refuse anything undeclared. */
 export interface ProviderCapabilities {
-  readonly mergeMethods: readonly CrMergeMethod[];
+  readonly mergeMethods: CrMergeMethod[];
   readonly autoMerge: boolean;
   readonly readyDraft: boolean;
   readonly updateBranch: boolean;
@@ -122,5 +122,5 @@ export interface ToolAuth {
   readonly tool: "gh" | "glab";
   readonly installed: boolean;
   readonly version: string | null;
-  readonly hosts: readonly { host: string; account: string | null }[];
+  readonly hosts: { host: string; account: string | null }[];
 }

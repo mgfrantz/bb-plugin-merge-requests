@@ -55,7 +55,7 @@ function toMergeStatus(value: unknown, conflicts: unknown): CrSummary["mergeabil
 }
 
 function toReviewDecision(
-  approvals: { required: number | null; given: readonly string[] },
+  approvals: { required: number | null; given: string[] },
 ): CrReviewDecision {
   if (approvals.required != null && approvals.required > 0 && approvals.given.length >= approvals.required) {
     return "approved";
@@ -77,7 +77,7 @@ function pipelineUrlOf(projectUrl: string | null, pipeline: Raw | null): string 
 
 interface Approvals {
   required: number | null;
-  given: readonly string[];
+  given: string[];
 }
 
 function approvalsOf(raw: Raw): Approvals {
