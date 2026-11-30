@@ -460,6 +460,12 @@ function ghFailure(operation: string, result: RunOutput): MrError {
   ) {
     return new MrError(`gh is not authenticated for ${operation}. ${text}`, "unauthenticated", HINT_GH_SETUP);
   }
+  if (lowered.includes("can not approve your own pull request")) {
+    return new MrError(
+      "GitHub does not let you approve your own pull request. Ask for a review from someone else, or just merge it.",
+      "conflict",
+    );
+  }
   if (lowered.includes("protected branch") || lowered.includes("not authorized") || lowered.includes("forbidden") || lowered.includes("required status checks")) {
     return new MrError(`GitHub refused ${operation}: ${text}`, "conflict");
   }
