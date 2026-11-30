@@ -354,9 +354,15 @@ export const GitHubAuth = {
     // gh exits non-zero when some configured host fails; judge by the text.
     const hosts: { host: string; account: string | null }[] = [];
     const text = `${result.stdout}\n${result.stderr}`;
+    const seen = new Set<string>();
     for (const line of text.split("\n")) {
       const match = /Logged in to (\S+) account (\S+)/i.exec(line) ?? /Logged in to (\S+) as (\S+)/i.exec(line);
       if (match !== null) {
+        const key = `${match[1]?.toLowerCase()}:${match[2]}`;
+        // gh prints one line per credential (a token and hosts.yml can both
+        // name the same account); one line per host+account is enough.
+        if (seen.has(key)) continue;
+        seen.add(key);
         hosts.push({ host: match[1]?.toLowerCase() ?? "", account: match[2] ?? null });
       }
     }

@@ -403,12 +403,10 @@ export class GitHubProvider {
   }
 
   async repoLabels(target: RepoTarget): Promise<CrLabel[]> {
-    const result = await this.runner.run({
-      tool: "gh",
-      args: ["label", "list", "--json", "name,color,description", "--limit", "200"],
-      cwd: this.cwd,
-      env: ghEnv(target),
-    });
+    const result = await this.gh(
+      ["label", "list", "--json", "name,color,description", "--limit", "200"],
+      target,
+    );
     if (result.exitCode !== 0) throw ghFailure(`list labels of ${target.repository}`, result);
     const rows = JSON.parse(result.stdout) as Raw[];
     return rows.map((row) => ({ name: rawString(row.name) ?? "", color: rawString(row.color) }));
