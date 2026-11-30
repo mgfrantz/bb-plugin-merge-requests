@@ -82,6 +82,22 @@ const listInput = targetSchema.extend({
 });
 
 export const uiContract = defineRpcContract({
+  detect: {
+    experimental_retryable: true,
+    input: z.union([
+      z.object({ threadId: z.string().min(1).max(64) }).strict(),
+      z.null(),
+    ]),
+    output: z.object({
+      target: z
+        .object({
+          provider: z.enum(["github", "gitlab"]),
+          host: z.string().nullable(),
+          repository: z.string(),
+        })
+        .nullable(),
+    }),
+  },
   status: {
     experimental_retryable: true,
     /** The panel passes an empty object; bare CLI callers pass no body at all. */

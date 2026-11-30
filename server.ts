@@ -827,6 +827,14 @@ export default async function plugin(bb: BbPluginApi) {
   // no checkout cwd (the panel names the repository directly).
   // ---------------------------------------------------------------------------
   bb.rpc.register(uiContract, {
+    detect: async (input) => {
+      const service = makeService(bb, {
+        threadId: input?.threadId ?? null,
+        cwd: null,
+        paths: await cliPaths(),
+      });
+      return { target: await service.detect() };
+    },
     status: async () => {
       const service = makeService(bb, { threadId: null, cwd: null, paths: await cliPaths() });
       return { auths: await service.status() };

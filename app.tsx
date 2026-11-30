@@ -7,6 +7,7 @@ import {
   definePluginApp,
   useRpc,
   Markdown,
+  type PluginNavPanelProps,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { UiAuth, UiContract, UiDetail, UiSummary, UiTarget } from "./ui-contract.js";
@@ -69,12 +70,38 @@ export default definePluginApp((app) => {
     path: "mr",
     component: Panel,
   });
+
+  // The side-panel tab action: appears in the new-tab picker beside a thread
+  // (like Open browser or Jira) and opens the panel as a closable tab that
+  // knows its thread's checkout.
+  app.slots.experimental_tab({
+    id: PANEL_ID,
+    title: "Merge Requests",
+    icon: "GitMerge",
+    tooltip: "Browse and act on pull/merge requests",
+    context: { kind: "thread" },
+    availability: "action",
+    layout: "padded",
+    component: PanelTab,
+    run: ({ experimental_panel }) => {
+      experimental_panel.openTab({
+        tab: { id: PANEL_ID, context: { kind: "thread" }, availability: "action" },
+        title: "Merge Requests",
+      });
+    },
+  });
 });
 
-function Panel() {
+/** The thread tab hands the panel the thread, so it can auto-detect the repo. */
+function PanelTab(props: { threadId: string; params: unknown }) {
+  return <Panel subPath="" threadId={props.threadId} />;
+}
+
+function Panel({ threadId }: PluginNavPanelProps & { threadId?: string | null }) {
   const rpc = useRpc<UiContract>();
   const [selection, setSelection] = useState(loadTarget);
   const [repositoryDraft, setRepositoryDraft] = useState(selection.repository);
+  const [detecting, setDetecting] = useState(false);
   const [state, setState] = useState<"open" | "closed" | "merged" | "all">("open");
   const [rows, setRows] = useState<UiSummary[] | null>(null);
   const [auths, setAuths] = useState<UiAuth[] | null>(null);
@@ -136,6 +163,33 @@ function Panel() {
   useEffect(() => {
     void loadList();
   }, [loadList]);
+
+  /** A thread tab prefills from the thread's own checkout when none is stored. */
+  const detectFromThread = useCallback(async () => {
+    if (threadId == null || threadId.length === 0) return;
+    setDetecting(true);
+    try {
+      const { target } = await rpc.call("detect", { threadId });
+      if (target != null && target.repository.length > 0) {
+        setRepositoryDraft(target.repository);
+        setSelection({ provider: target.provider, repository: target.repository });
+        localStorage.setItem(
+          STORE_KEY,
+          JSON.stringify({ provider: target.provider, repository: target.repository }),
+        );
+      }
+    } catch {
+      // No checkout to read; the picker stays manual.
+    } finally {
+      setDetecting(false);
+    }
+  }, [rpc, threadId]);
+
+  useEffect(() => {
+    if (selection.repository.trim().length === 0 && threadId != null) void detectFromThread();
+    // Run once per thread on mount; explicit re-detection goes through the button.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [threadId]);
 
   useEffect(() => {
     if (selected != null) void loadDetail(selected, showDiff);
@@ -203,6 +257,18 @@ function Panel() {
             Load
           </button>
         </div>
+        {threadId != null && (
+          <div className="flex justify-end">
+            <button
+              type="button"
+              className="text-[10px] text-neutral-400 underline disabled:opacity-50"
+              disabled={detecting}
+              onClick={() => void detectFromThread()}
+            >
+              {detecting ? "detecting…" : "detect repository from this thread"}
+            </button>
+          </div>
+        )}
         <div className="flex items-center gap-1">
           {(["open", "closed", "merged", "all"] as const).map((option) => (
             <button
