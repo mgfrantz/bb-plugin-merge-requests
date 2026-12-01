@@ -2,13 +2,23 @@
   "name": "bb-plugin-merge-requests",
   "version": "0.3.0",
   "type": "module",
+  "keywords": [
+    "bb-plugin",
+    "github",
+    "gitlab",
+    "pull-requests",
+    "merge-requests",
+    "code-review",
+    "ci",
+    "cli"
+  ],
   "engines": {
     "bb": ">=0.50",
     "bbPluginSdk": ">=0.6.157"
   },
   "bb": {
     "name": "Merge Requests",
-    "description": "Create, review, approve, merge, and tag GitHub pull requests and GitLab merge requests from bb, through the gh and glab CLIs.",
+    "description": "Review, approve, and merge GitHub pull requests and GitLab merge requests without leaving a thread. List open changes with CI, conflict, and review state, read the full diff, and act from the `bb mr` command set or agent tools. Merge now or arm auto-merge so CI gates the merge; `--head-sha` refuses to merge a branch that moved since it was read. Requires the `gh` or `glab` CLI, authenticated with `gh auth login` or `glab auth login`; the plugin stores no credentials.",
     "branding": {
       "icon": "GitMerge"
     },
@@ -16,6 +26,13 @@
     "app": "./app.tsx",
     "host": "./host.ts",
     "skills": ["skills"]
+  },
+  "bbMarketplace": {
+    "category": "code-and-reviews",
+    "screenshots": [
+      "./screenshots/merge-requests/mr-list.jpg",
+      "./screenshots/merge-requests/mr-detail.jpg"
+    ]
   },
   "dependencies": {
     "zod": "^4.6.5"
