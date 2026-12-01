@@ -47,4 +47,7 @@ plugin does not hold credentials itself.
    expected behavior, not a failure.
 
 The `mr_*` agent tools (mr_list, mr_view, mr_create, mr_comment, mr_review,
-mr_merge, mr_tag) do the same from a thread without a shell.
+mr_merge, mr_tag) do the same from a thread without a shell. Users can also
+type `#` in the chat composer to autocomplete pull/merge requests from the
+current repository; picked mentions resolve into agent-only context at send
+time.

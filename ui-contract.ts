@@ -74,7 +74,25 @@ const authSchema = z.object({
   hosts: z.array(z.object({ host: z.string(), account: z.string().nullable() })),
 });
 
+const detectedTargetSchema = z.object({
+  provider: z.enum(["github", "gitlab"]),
+  host: z.string().nullable(),
+  repository: z.string(),
+});
+
+const rememberedRepoSchema = z.object({
+  provider: z.enum(["github", "gitlab"]),
+  host: z.string().nullable(),
+  repository: z.string(),
+  lastUsedAt: z.number(),
+  contributedAt: z.number().nullable(),
+  useCount: z.number().int().min(0),
+  source: z.enum(["contributed", "recent", "project"]),
+  projectName: z.string().nullable(),
+});
+
 const listInput = targetSchema.extend({
+  threadId: z.string().min(1).max(64).optional(),
   state: z.enum(["open", "closed", "merged", "all"]),
   author: z.string().max(100).optional(),
   labels: z.array(z.string().max(100)).max(10).optional(),
@@ -89,14 +107,29 @@ export const uiContract = defineRpcContract({
       z.null(),
     ]),
     output: z.object({
-      target: z
-        .object({
-          provider: z.enum(["github", "gitlab"]),
-          host: z.string().nullable(),
-          repository: z.string(),
-        })
-        .nullable(),
+      target: detectedTargetSchema.nullable(),
     }),
+  },
+  repositories: {
+    experimental_retryable: true,
+    input: z.union([
+      z.object({ threadId: z.string().min(1).max(64).optional() }).strict(),
+      z.null(),
+    ]),
+    output: z.object({
+      current: detectedTargetSchema.nullable(),
+      repositories: z.array(rememberedRepoSchema),
+    }),
+  },
+  forgetRepository: {
+    input: z
+      .object({
+        provider: z.enum(["github", "gitlab"]),
+        host: z.string().max(200).nullable().optional(),
+        repository: z.string().min(1).max(200),
+      })
+      .strict(),
+    output: z.object({ removed: z.boolean() }),
   },
   status: {
     experimental_retryable: true,
@@ -112,6 +145,7 @@ export const uiContract = defineRpcContract({
   view: {
     experimental_retryable: true,
     input: targetSchema.extend({
+      threadId: z.string().min(1).max(64).optional(),
       number: z.number().int().min(1),
       withDiff: z.boolean(),
       comments: z.number().int().min(0).max(100),
@@ -170,3 +204,4 @@ export type UiAuth = z.infer<typeof authSchema>;
 export type UiLabel = z.infer<typeof labelSchema>;
 export type UiCheck = z.infer<typeof checkSchema>;
 export type UiTarget = z.infer<typeof targetSchema>;
+export type UiRememberedRepo = z.infer<typeof rememberedRepoSchema>;

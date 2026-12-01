@@ -9,12 +9,26 @@ import type {
   CrComment,
   CrDetail,
   CrLabel,
+  CrMentionCandidate,
   CrMergeMethod,
   CrReviewDecision,
   CrState,
   CrSummary,
 } from "./types.js";
 import { GITHUB_CAPABILITIES, type ProviderCapabilities } from "./types.js";
+
+/** Lightweight field set for composer `#` autocomplete (omits slow GraphQL fields like mergeable). */
+const GH_MENTION_FIELDS = [
+  "number",
+  "title",
+  "url",
+  "state",
+  "isDraft",
+  "headRefName",
+  "baseRefName",
+  "author",
+  "updatedAt",
+].join(",");
 
 const GH_LIST_FIELDS = [
   "number",
@@ -131,6 +145,22 @@ function toChecks(rollup: unknown): { checks: CrCheck[]; state: CrChecksState } 
   return { checks, state };
 }
 
+function toMentionCandidate(repository: string, raw: Raw): CrMentionCandidate {
+  return {
+    provider: "github",
+    repository,
+    number: rawNumber(raw.number) ?? 0,
+    title: rawString(raw.title) ?? "",
+    url: rawString(raw.url) ?? "",
+    state: toState(raw.state),
+    isDraft: raw.isDraft === true,
+    headBranch: rawString(raw.headRefName) ?? "",
+    baseBranch: rawString(raw.baseRefName) ?? "",
+    author: rawAuthor(raw.author),
+    updatedAt: rawString(raw.updatedAt) ?? "",
+  };
+}
+
 function toSummary(repository: string, raw: Raw): CrSummary {
   const { checks, state: checksState } = toChecks(raw.statusCheckRollup);
   const autoMerge = raw.autoMergeRequest;
@@ -203,6 +233,40 @@ export class GitHubProvider {
       timeoutMs: options.timeoutMs,
     });
     return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+  }
+
+  async listMentions(
+    target: RepoTarget,
+    limit: number,
+    timeoutMs?: number,
+  ): Promise<CrMentionCandidate[]> {
+    const result = await this.gh(
+      ["pr", "list", "--state", "all", "--limit", String(limit), "--json", GH_MENTION_FIELDS],
+      target,
+      { timeoutMs },
+    );
+    if (result.exitCode !== 0) throw ghFailure("list pull requests", result);
+    const rows = JSON.parse(result.stdout) as Raw[];
+    return rows.map((row) => toMentionCandidate(target.repository, row));
+  }
+
+  async viewMention(
+    target: RepoTarget,
+    number: number,
+    timeoutMs?: number,
+  ): Promise<CrMentionCandidate | null> {
+    const result = await this.gh(
+      ["pr", "view", String(number), "--json", GH_MENTION_FIELDS],
+      target,
+      { timeoutMs },
+    );
+    if (result.exitCode !== 0) {
+      const error = ghFailure(`view ${ref(target, number)}`, result);
+      if (error.code === "not-found") return null;
+      throw error;
+    }
+    const raw = JSON.parse(result.stdout) as Raw;
+    return toMentionCandidate(target.repository, raw);
   }
 
   async list(
