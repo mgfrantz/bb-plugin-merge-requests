@@ -29,6 +29,8 @@ export interface RunResult {
  * Where subprocesses run. `ctx.threadId` names the invoking thread's host;
  * without one (or when the thread has no environment) the server's primary
  * host is used, which is where the checkouts and CLI credentials usually live.
+ * Hosted servers have no local enrolled host at all, so as a last resort the
+ * first connected machine is used.
  */
 export async function resolveHostId(
   bb: BbPluginApi,
@@ -48,10 +50,23 @@ export async function resolveHostId(
     }
   }
   const config = await bb.sdk.system.config();
-  if (config.primaryHostId == null) {
-    throw new Error("The server's primary host is not initialized, so there is nowhere to run the source-control CLIs.");
+  if (config.primaryHostId != null) {
+    return config.primaryHostId;
   }
-  return config.primaryHostId;
+  const connected = (await bb.sdk.hosts.list()).filter(
+    (host) => host.status === "connected" && host.lifecycle.phase === "active",
+  );
+  const chosen = connected.find((host) => host.type === "persistent") ?? connected[0];
+  if (chosen == null) {
+    throw new Error(
+      "No connected BB host is available to run the source-control CLIs. " +
+        "Enroll a machine with gh/glab installed (bb machine enroll), or open the panel from a thread that has a checkout.",
+    );
+  }
+  bb.log.info(
+    `merge-requests: the primary host is not initialized; running the source-control CLIs on connected host ${chosen.name} (${chosen.id})`,
+  );
+  return chosen.id;
 }
 
 export class HostRunner {
