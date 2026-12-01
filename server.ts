@@ -118,6 +118,9 @@ export function announceChangeRequest(
   });
 }
 
+// Re-exported for tests; the plugin loader only consumes the default export.
+export { resolveHostId } from "./src/exec.js";
+
 export default async function plugin(bb: BbPluginApi) {
   bb.log.info("loaded");
 
