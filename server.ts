@@ -10,7 +10,9 @@ import { detailText, resultText, statusText, summariesText } from "./src/format.
 import { MrError } from "./src/errors.js";
 import { resolveHostId } from "./src/exec.js";
 import { MrMentionProvider } from "./src/mentions.js";
+import { RepoHistoryStore } from "./src/repo-history.js";
 import { MrService } from "./src/service.js";
+import type { RepoTarget } from "./src/types.js";
 import { uiContract } from "./ui-contract.js";
 
 type RepoOptions = {
@@ -65,10 +67,11 @@ async function runCommand(
   json: boolean,
   paths: Partial<Record<"gh" | "glab", string>>,
   announce: boolean,
+  onTargetUsed: (target: RepoTarget, contributed: boolean) => void | Promise<void>,
   work: (service: MrService) => Promise<{ text: string; summary?: unknown }>,
 ): Promise<{ exitCode: number; stdout: string }> {
   try {
-    const service = new MrService(bb, { threadId: ctx.threadId, cwd: ctx.cwd }, paths);
+    const service = new MrService(bb, { threadId: ctx.threadId, cwd: ctx.cwd, onTargetUsed }, paths);
     const { text, summary } = await work(service);
     if (announce) announceChangeRequest(bb, summary, ctx.threadId);
     return { exitCode: 0, stdout: json ? JSON.stringify({ ok: true, result: summary ?? text }) : text };
@@ -148,9 +151,21 @@ export default async function plugin(bb: BbPluginApi) {
   // per call, so nothing long-lived is needed here.
 
   // ---------------------------------------------------------------------------
-  // Composer `#` mention provider: autocomplete PRs/MRs from the current repo.
+  // Persistent repository history across all threads + `#` mention provider.
   // ---------------------------------------------------------------------------
-  const mentions = new MrMentionProvider(bb, cliPaths);
+  const repoHistory = new RepoHistoryStore(bb, cliPaths);
+  const recordTargetUsed = async (target: RepoTarget, contributed: boolean): Promise<void> => {
+    await repoHistory.record(target, { contributed });
+  };
+  const runCli = (
+    ctx: { threadId?: string | null; cwd?: string | null; signal?: AbortSignal },
+    json: boolean,
+    paths: Partial<Record<"gh" | "glab", string>>,
+    announce: boolean,
+    work: (service: MrService) => Promise<{ text: string; summary?: unknown }>,
+  ) => runCommand(bb, ctx, json, paths, announce, recordTargetUsed, work);
+
+  const mentions = new MrMentionProvider(bb, cliPaths, repoHistory);
 
   bb.ui.registerMentionProvider({
     id: "mr",
@@ -161,6 +176,11 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.events.on("thread.active", ({ thread }) => {
+    mentions.warm(thread.id, thread.projectId);
+  });
+
+  bb.events.on("thread.idle", ({ thread }) => {
+    // Remember repositories worked on in any thread even if `bb mr` was not called.
     mentions.warm(thread.id, thread.projectId);
   });
 
@@ -229,7 +249,7 @@ export default async function plugin(bb: BbPluginApi) {
           summary: "Show gh and glab availability and login on the host machine",
           options: toJsonOption(),
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), false, async (service) => ({
+            return runCli(ctx, input.options.json, await cliPaths(), false, async (service) => ({
               text: statusText(await service.status()),
             }));
           },
@@ -251,7 +271,7 @@ export default async function plugin(bb: BbPluginApi) {
           }),
           constraints: [atMostOneRepoFlag],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), false, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), false, async (service) => {
               const rows = await service.list({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -282,7 +302,7 @@ export default async function plugin(bb: BbPluginApi) {
           positionals: mrNumberPositional(),
           constraints: [atMostOneRepoFlag],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), true, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), true, async (service) => {
               const detail = await service.view({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -309,7 +329,7 @@ export default async function plugin(bb: BbPluginApi) {
           }),
           constraints: [atMostOneRepoFlag, repoRequires],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), true, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), true, async (service) => {
               const summary = await service.create({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -336,7 +356,7 @@ export default async function plugin(bb: BbPluginApi) {
           positionals: mrNumberPositional(),
           constraints: [atMostOneRepoFlag],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), false, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), false, async (service) => {
               await service.comment({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -358,7 +378,7 @@ export default async function plugin(bb: BbPluginApi) {
           positionals: mrNumberPositional(),
           constraints: [atMostOneRepoFlag],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), false, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), false, async (service) => {
               await service.review({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -381,7 +401,7 @@ export default async function plugin(bb: BbPluginApi) {
           positionals: mrNumberPositional(),
           constraints: [atMostOneRepoFlag],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), false, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), false, async (service) => {
               await service.review({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -416,7 +436,7 @@ export default async function plugin(bb: BbPluginApi) {
           positionals: mrNumberPositional(),
           constraints: [atMostOneRepoFlag],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), false, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), false, async (service) => {
               const summary = await service.merge({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -446,7 +466,7 @@ export default async function plugin(bb: BbPluginApi) {
           positionals: mrNumberPositional(),
           constraints: [atMostOneRepoFlag],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), false, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), false, async (service) => {
               const summary = await service.setState({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -466,7 +486,7 @@ export default async function plugin(bb: BbPluginApi) {
           positionals: mrNumberPositional(),
           constraints: [atMostOneRepoFlag],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), false, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), false, async (service) => {
               const summary = await service.setState({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -489,7 +509,7 @@ export default async function plugin(bb: BbPluginApi) {
           positionals: mrNumberPositional(),
           constraints: [atMostOneRepoFlag],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), false, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), false, async (service) => {
               const summary = await service.setState({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -510,7 +530,7 @@ export default async function plugin(bb: BbPluginApi) {
           positionals: mrNumberPositional(),
           constraints: [atMostOneRepoFlag],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), false, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), false, async (service) => {
               const summary = await service.setState({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -533,7 +553,7 @@ export default async function plugin(bb: BbPluginApi) {
           ],
           constraints: [atMostOneRepoFlag],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), false, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), false, async (service) => {
               const summary = await service.setLabels({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -556,7 +576,7 @@ export default async function plugin(bb: BbPluginApi) {
           ],
           constraints: [atMostOneRepoFlag],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), false, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), false, async (service) => {
               const summary = await service.setLabels({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -575,7 +595,7 @@ export default async function plugin(bb: BbPluginApi) {
           options: withRepoOptions({ json: { type: "boolean", description: "Emit machine-readable JSON" } }),
           constraints: [atMostOneRepoFlag, repoRequires],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), false, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), false, async (service) => {
               const labels = await service.repoLabels({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -596,7 +616,7 @@ export default async function plugin(bb: BbPluginApi) {
           positionals: mrNumberPositional(),
           constraints: [atMostOneRepoFlag],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), false, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), false, async (service) => {
               await service.updateBranch({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -614,7 +634,7 @@ export default async function plugin(bb: BbPluginApi) {
           positionals: mrNumberPositional(),
           constraints: [atMostOneRepoFlag],
           async run(input, ctx) {
-            return runCommand(bb, ctx, input.options.json, await cliPaths(), false, async (service) => {
+            return runCli(ctx, input.options.json, await cliPaths(), false, async (service) => {
               const summary = await service.revert({
                 github: input.options.github,
                 gitlab: input.options.gitlab,
@@ -676,7 +696,11 @@ export default async function plugin(bb: BbPluginApi) {
     bb: BbPluginApi,
     context: { threadId?: string | null; cwd?: string | null; paths?: Partial<Record<"gh" | "glab", string>> },
   ): MrService {
-    return new MrService(bb, { threadId: context.threadId, cwd: context.cwd }, context.paths ?? {});
+    return new MrService(
+      bb,
+      { threadId: context.threadId, cwd: context.cwd, onTargetUsed: recordTargetUsed },
+      context.paths ?? {},
+    );
   }
 
   bb.agents.registerTool({
@@ -921,11 +945,37 @@ export default async function plugin(bb: BbPluginApi) {
         paths: await cliPaths(),
       });
       const detected = await service.detectWithHost();
-      if (detected != null && threadId != null) {
-        mentions.rememberThreadTarget(threadId, detected);
-        mentions.warm(threadId, null);
+      if (detected != null) {
+        void repoHistory.record(detected.target, { contributed: false });
+        if (threadId != null) {
+          mentions.rememberThreadTarget(threadId, detected);
+          mentions.warm(threadId, null);
+        }
       }
       return { target: detected?.target ?? null };
+    },
+    repositories: async (input) => {
+      const threadId = input?.threadId ?? null;
+      let current: RepoTarget | null = null;
+      if (threadId != null) {
+        const service = makeService(bb, { threadId, cwd: null, paths: await cliPaths() });
+        const detected = await service.detectWithHost();
+        if (detected != null) {
+          current = detected.target;
+          await repoHistory.record(detected.target, { contributed: false });
+          mentions.rememberThreadTarget(threadId, detected);
+        }
+      }
+      const repositories = await repoHistory.listAll({ includeProjects: true });
+      return { current, repositories };
+    },
+    forgetRepository: async (input) => {
+      const removed = await repoHistory.forget({
+        provider: input.provider,
+        host: input.host ?? null,
+        repository: input.repository,
+      });
+      return { removed };
     },
     status: async () => {
       const service = makeService(bb, { threadId: null, cwd: null, paths: await cliPaths() });
@@ -1046,6 +1096,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.onDispose(() => {
     mentions.clear();
+    repoHistory.clearMemoryCache();
     bb.log.info("disposed");
   });
 }

@@ -22,12 +22,26 @@ import {
   type ExperimentalThreadContextSegmentProps,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
-import type { UiAuth, UiContract, UiDetail, UiLabel, UiSummary, UiTarget } from "./ui-contract.js";
+import type {
+  UiAuth,
+  UiContract,
+  UiDetail,
+  UiLabel,
+  UiRememberedRepo,
+  UiSummary,
+  UiTarget,
+} from "./ui-contract.js";
 
 type Client = ReturnType<typeof useRpc<UiContract>>;
 type ProviderKind = "github" | "gitlab";
 type ListFilterState = "open" | "merged" | "closed" | "all";
 type BadgeTone = "ok" | "merged" | "warn" | "bad" | "muted";
+
+interface RepoSelection {
+  provider: ProviderKind;
+  host: string | null;
+  repository: string;
+}
 
 const PANEL_ID = "merge-requests";
 
@@ -41,14 +55,29 @@ const BTN_DANGER = `${BTN_BASE} border border-destructive/35 bg-destructive/10 p
 const INPUT_BASE =
   "rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
-function loadTarget(key: string): { provider: ProviderKind; repository: string } {
+function normalizeSelectionHost(provider: ProviderKind, host: string | null | undefined): string | null {
+  const trimmed = host?.trim().toLowerCase() ?? "";
+  if (trimmed.length === 0) return null;
+  if (provider === "github" && trimmed === "github.com") return null;
+  if (provider === "gitlab" && trimmed === "gitlab.com") return null;
+  return trimmed;
+}
+
+function repoKeyOf(target: { provider: ProviderKind; host?: string | null; repository: string }): string {
+  const host = normalizeSelectionHost(target.provider, target.host);
+  return `${target.provider}|${host ?? ""}|${target.repository.trim().replace(/\.git$/, "").toLowerCase()}`;
+}
+
+function loadTarget(key: string): RepoSelection {
   try {
     const raw = localStorage.getItem(key);
     if (raw != null) {
-      const parsed = JSON.parse(raw) as { provider?: string; repository?: string };
+      const parsed = JSON.parse(raw) as { provider?: string; host?: string | null; repository?: string };
       if (parsed.repository != null && parsed.repository.length > 0) {
+        const provider: ProviderKind = parsed.provider === "gitlab" ? "gitlab" : "github";
         return {
-          provider: parsed.provider === "gitlab" ? "gitlab" : "github",
+          provider,
+          host: normalizeSelectionHost(provider, parsed.host),
           repository: parsed.repository,
         };
       }
@@ -56,10 +85,10 @@ function loadTarget(key: string): { provider: ProviderKind; repository: string }
   } catch {
     // Corrupt or missing local state: fall through to defaults.
   }
-  return { provider: "github", repository: "" };
+  return { provider: "github", host: null, repository: "" };
 }
 
-function saveTarget(key: string, target: { provider: ProviderKind; repository: string }): void {
+function saveTarget(key: string, target: RepoSelection): void {
   try {
     localStorage.setItem(key, JSON.stringify(target));
   } catch {
@@ -67,12 +96,16 @@ function saveTarget(key: string, target: { provider: ProviderKind; repository: s
   }
 }
 
-function targetOf(selection: { provider: ProviderKind; repository: string }): UiTarget {
+function targetOf(selection: RepoSelection): UiTarget {
   // RPC inputs must be JSON values: keys with `undefined` are refused at the
   // wire boundary, so the absent side is omitted, never set to undefined.
   const repository = selection.repository.trim();
   if (repository.length === 0) return {};
-  return selection.provider === "github" ? { github: repository } : { gitlab: repository };
+  const host = normalizeSelectionHost(selection.provider, selection.host);
+  return {
+    ...(selection.provider === "github" ? { github: repository } : { gitlab: repository }),
+    ...(host != null ? { host } : {}),
+  };
 }
 
 function crArgs(cr: { provider: ProviderKind; repository: string }): UiTarget {
@@ -576,10 +609,10 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
 
   /** Thread tabs remember per thread; the sidebar page keeps one shared choice. */
   const storeKey = threadId != null && threadId.length > 0 ? `${pluginId}:target:${threadId}` : `${pluginId}:target`;
-  const [selection, setSelection] = useState(() => loadTarget(storeKey));
-  const [repositoryDraft, setRepositoryDraft] = useState(selection.repository);
-  const [providerDraft, setProviderDraft] = useState<ProviderKind>(selection.provider);
-  const [detected, setDetected] = useState(false);
+  const [selection, setSelection] = useState<RepoSelection>(() => loadTarget(storeKey));
+  const [knownRepos, setKnownRepos] = useState<UiRememberedRepo[]>([]);
+  const [detectedRepo, setDetectedRepo] = useState<RepoSelection | null>(null);
+  const [loadingRepos, setLoadingRepos] = useState(false);
   const [detecting, setDetecting] = useState(false);
   const [state, setState] = useState<ListFilterState>("open");
   const [filterText, setFilterText] = useState("");
@@ -594,6 +627,34 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
   const [error, setError] = useState<string | null>(null);
   const [wantDiff, setWantDiff] = useState(false);
   const detailRequestId = useRef(0);
+
+  const loadRepositories = useCallback(async (): Promise<{
+    current: RepoSelection | null;
+    repositories: UiRememberedRepo[];
+  }> => {
+    setLoadingRepos(true);
+    try {
+      const result = await rpc.call(
+        "repositories",
+        threadId != null && threadId.length > 0 ? { threadId } : null,
+      );
+      const current: RepoSelection | null =
+        result.current != null && result.current.repository.length > 0
+          ? {
+              provider: result.current.provider,
+              host: normalizeSelectionHost(result.current.provider, result.current.host),
+              repository: result.current.repository,
+            }
+          : null;
+      setDetectedRepo(current);
+      setKnownRepos(result.repositories);
+      return { current, repositories: result.repositories };
+    } catch {
+      return { current: null, repositories: [] };
+    } finally {
+      setLoadingRepos(false);
+    }
+  }, [rpc, threadId]);
 
   const loadList = useCallback(async () => {
     if (selection.repository.trim().length === 0) {
@@ -670,6 +731,25 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
     void loadList();
   }, [loadList]);
 
+  const chooseRepo = useCallback(
+    (next: RepoSelection) => {
+      const cleaned: RepoSelection = {
+        provider: next.provider,
+        host: normalizeSelectionHost(next.provider, next.host),
+        repository: next.repository.trim().replace(/\.git$/, ""),
+      };
+      if (cleaned.repository.length === 0) return;
+      saveTarget(storeKey, cleaned);
+      setSelection(cleaned);
+      setSelected(null);
+      setDetail(null);
+      setWantDiff(false);
+      setFilterText("");
+      setError(null);
+    },
+    [storeKey],
+  );
+
   /** A thread tab prefills from the thread's own checkout every time it opens. */
   const detectFromThread = useCallback(async () => {
     if (threadId == null || threadId.length === 0) return;
@@ -677,18 +757,38 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
     try {
       const { target } = await rpc.call("detect", { threadId });
       if (target != null && target.repository.length > 0) {
-        setProviderDraft(target.provider);
-        setRepositoryDraft(target.repository);
-        setSelection({ provider: target.provider, repository: target.repository });
-        saveTarget(storeKey, { provider: target.provider, repository: target.repository });
-        setDetected(true);
+        const next: RepoSelection = {
+          provider: target.provider,
+          host: normalizeSelectionHost(target.provider, target.host),
+          repository: target.repository,
+        };
+        setDetectedRepo(next);
+        saveTarget(storeKey, next);
+        setSelection(next);
+        void loadRepositories();
       }
     } catch {
       // No checkout to read; the picker stays manual.
     } finally {
       setDetecting(false);
     }
-  }, [rpc, threadId, storeKey]);
+  }, [rpc, threadId, storeKey, loadRepositories]);
+
+  const forgetRepo = useCallback(
+    async (repo: UiRememberedRepo) => {
+      try {
+        await rpc.call("forgetRepository", {
+          provider: repo.provider,
+          host: repo.host,
+          repository: repo.repository,
+        });
+        setKnownRepos((prev) => prev.filter((item) => repoKeyOf(item) !== repoKeyOf(repo)));
+      } catch (cause) {
+        toast.error(cause instanceof Error ? cause.message : String(cause));
+      }
+    },
+    [rpc],
+  );
 
   const presetKey =
     effectivePreset != null
@@ -696,36 +796,41 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
       : "";
 
   useEffect(() => {
+    let active = true;
     if (effectivePreset != null && effectivePreset.repository.length > 0) {
-      setProviderDraft(effectivePreset.provider);
-      setRepositoryDraft(effectivePreset.repository);
-      setSelection({ provider: effectivePreset.provider, repository: effectivePreset.repository });
-      saveTarget(storeKey, { provider: effectivePreset.provider, repository: effectivePreset.repository });
+      const next: RepoSelection = {
+        provider: effectivePreset.provider,
+        host: null,
+        repository: effectivePreset.repository,
+      };
+      setSelection(next);
+      saveTarget(storeKey, next);
       if (effectivePreset.number != null) {
         setDetail(null);
         setWantDiff(false);
         setSelected(effectivePreset.number);
       }
-      return;
+      void loadRepositories();
+      return () => {
+        active = false;
+      };
     }
-    if (threadId != null) void detectFromThread();
+    void loadRepositories().then(({ current }) => {
+      if (!active) return;
+      if (current != null && threadId != null) {
+        setSelection(current);
+        saveTarget(storeKey, current);
+      }
+    });
+    return () => {
+      active = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [presetKey, threadId]);
 
   useEffect(() => {
     if (selected != null) void loadDetail(selected, wantDiff);
   }, [selected, wantDiff, loadDetail]);
-
-  const applyTarget = () => {
-    const repository = repositoryDraft.trim().replace(/\.git$/, "");
-    const next = { provider: providerDraft, repository };
-    saveTarget(storeKey, next);
-    setSelection(next);
-    setSelected(null);
-    setDetail(null);
-    setWantDiff(false);
-    setDetected(false);
-  };
 
   const openItem = (number: number) => {
     setDetail(null);
@@ -742,7 +847,7 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
     setLoadingDiff(false);
   };
 
-  /** One mutation at a time; every action refreshes the open views. */
+  /** One mutation at a time; every action refreshes the open views and repo history. */
   const act = async (work: (rpc: Client) => Promise<string>) => {
     setBusy(true);
     setError(null);
@@ -751,6 +856,7 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
       toast.success(message);
       if (selected != null) await loadDetail(selected, wantDiff);
       await loadList();
+      void loadRepositories();
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
       setError(message);
@@ -785,80 +891,78 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
     return auths.find((entry) => entry.tool === tool) ?? null;
   }, [auths, selection.provider]);
 
-  const targetDirty =
-    repositoryDraft.trim().replace(/\.git$/, "") !== selection.repository ||
-    providerDraft !== selection.provider;
+  const isCurrentCheckout =
+    detectedRepo != null &&
+    selection.repository.length > 0 &&
+    repoKeyOf(detectedRepo) === repoKeyOf(selection);
 
   return (
     <div className="flex h-full flex-col gap-3 overflow-y-auto p-3.5 text-sm text-foreground">
-      {/* Compact repository & toolbar header */}
+      {/* Repository picker & toolbar header */}
       <header className="flex flex-col gap-2">
         <div className="flex items-center gap-1.5">
-          <select
-            aria-label="Host provider"
-            className={`${INPUT_BASE} shrink-0 px-2`}
-            value={providerDraft}
-            onChange={(event) => {
-              const nextProvider: ProviderKind = event.target.value === "gitlab" ? "gitlab" : "github";
-              setProviderDraft(nextProvider);
+          <RepoPicker
+            selection={selection}
+            detectedRepo={detectedRepo}
+            repositories={knownRepos}
+            loading={loadingRepos}
+            onSelect={(next) => {
+              chooseRepo(next);
+              // Refresh history list after the load records the new selection.
+              setTimeout(() => void loadRepositories(), 600);
+            }}
+            onForget={(repo) => void forgetRepo(repo)}
+            onOpen={() => void loadRepositories()}
+          />
+          <button
+            type="button"
+            className={`${BTN_SECONDARY} shrink-0 px-2`}
+            title="Refresh"
+            aria-label="Refresh"
+            disabled={loadingList || loadingDetail || selection.repository.length === 0}
+            onClick={() => {
+              if (selected != null) void loadDetail(selected, wantDiff);
+              void loadList();
+              void loadRepositories();
             }}
           >
-            <option value="github">GitHub</option>
-            <option value="gitlab">GitLab</option>
-          </select>
-          <input
-            aria-label="Repository"
-            placeholder={providerDraft === "github" ? "owner/name" : "group/project"}
-            className={`${INPUT_BASE} min-w-0 flex-1 font-mono`}
-            value={repositoryDraft}
-            onChange={(event) => setRepositoryDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") applyTarget();
-            }}
-          />
-          {targetDirty || selection.repository.length === 0 ? (
-            <button type="button" className={BTN_PRIMARY} onClick={applyTarget}>
-              Load
-            </button>
-          ) : (
-            <button
-              type="button"
-              className={`${BTN_SECONDARY} px-2`}
-              title="Refresh"
-              aria-label="Refresh"
-              disabled={loadingList || loadingDetail}
-              onClick={() => {
-                if (selected != null) void loadDetail(selected, wantDiff);
-                void loadList();
-              }}
-            >
-              <Icon
-                name="RefreshCw"
-                className={`size-3.5 ${loadingList || loadingDetail ? "animate-spin" : ""}`}
-                aria-hidden
-              />
-            </button>
-          )}
+            <Icon
+              name="RefreshCw"
+              className={`size-3.5 ${loadingList || loadingDetail ? "animate-spin" : ""}`}
+              aria-hidden
+            />
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
           <div className="flex items-center gap-1.5">
             {threadId != null && (
               <>
-                {detected && (
+                {isCurrentCheckout && (
                   <span className="inline-flex items-center gap-1 text-muted-foreground">
                     <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden />
-                    <span>Auto-detected</span>
+                    <span>Current checkout</span>
                   </span>
                 )}
-                <button
-                  type="button"
-                  className="text-muted-foreground underline decoration-border underline-offset-2 transition-colors hover:text-foreground disabled:opacity-50"
-                  disabled={detecting}
-                  onClick={() => void detectFromThread()}
-                >
-                  {detecting ? "Detecting…" : detected ? "Re-detect" : "Detect repo"}
-                </button>
+                {detectedRepo != null && !isCurrentCheckout && (
+                  <button
+                    type="button"
+                    className="text-muted-foreground underline decoration-border underline-offset-2 transition-colors hover:text-foreground"
+                    onClick={() => chooseRepo(detectedRepo)}
+                  >
+                    Back to {detectedRepo.repository.split("/").pop()}
+                  </button>
+                )}
+                {detectedRepo == null && (
+                  <button
+                    type="button"
+                    className="text-muted-foreground underline decoration-border underline-offset-2 transition-colors hover:text-foreground disabled:opacity-50"
+                    disabled={detecting}
+                    onClick={() => void detectFromThread()}
+                  >
+                    {detecting ? "Detecting…" : "Detect repo"}
+                  </button>
+                )}
               </>
             )}
           </div>
@@ -955,14 +1059,35 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
       )}
 
       {selection.repository.trim().length === 0 ? (
-        <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-muted/20 px-4 py-8 text-center">
+        <div className="flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed border-border bg-muted/20 px-4 py-8 text-center">
           <Icon name="GitMerge" className="size-6 text-muted-foreground" aria-hidden />
-          <p className="text-xs font-medium text-foreground">Choose a repository to browse</p>
-          <p className="max-w-xs text-xs text-muted-foreground">
-            Enter a GitHub repo as <code className="rounded bg-muted px-1 py-0.5 font-mono">owner/name</code> or a
-            GitLab project as <code className="rounded bg-muted px-1 py-0.5 font-mono">group/project</code>. Tip: type{" "}
-            <code className="rounded bg-muted px-1 py-0.5 font-mono">#</code> in chat to reference PRs/MRs inline.
-          </p>
+          <div className="flex flex-col gap-1">
+            <p className="text-xs font-medium text-foreground">Choose a repository to browse</p>
+            <p className="max-w-xs text-xs text-muted-foreground">
+              Pick from the dropdown above, or type <code className="rounded bg-muted px-1 py-0.5 font-mono">#</code> in
+              chat to reference PRs/MRs inline.
+            </p>
+          </div>
+          {knownRepos.length > 0 && (
+            <div className="flex flex-wrap justify-center gap-1.5 pt-1">
+              {knownRepos.slice(0, 6).map((repo) => (
+                <button
+                  key={repoKeyOf(repo)}
+                  type="button"
+                  className={`${BTN_SECONDARY} px-2.5 py-1 font-mono text-[11px]`}
+                  onClick={() =>
+                    chooseRepo({
+                      provider: repo.provider,
+                      host: repo.host,
+                      repository: repo.repository,
+                    })
+                  }
+                >
+                  <span>{repo.repository}</span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       ) : selected != null ? (
         detail == null && loadingDetail ? (
@@ -1066,6 +1191,336 @@ function Panel({ threadId, preset, subPath }: PluginNavPanelProps & { threadId?:
             </li>
           ))}
         </ul>
+      )}
+    </div>
+  );
+}
+
+interface PickerOption {
+  readonly key: string;
+  readonly group: "current" | "contributed" | "recent" | "project" | "custom";
+  readonly selection: RepoSelection;
+  readonly label: string;
+  readonly meta: string | null;
+  readonly repo?: UiRememberedRepo;
+}
+
+function parseCustomRepoInput(raw: string, fallbackProvider: ProviderKind): RepoSelection | null {
+  const trimmed = raw.trim().replace(/\.git$/, "");
+  if (trimmed.length === 0) return null;
+  const httpsMatch = /^https?:\/\/(?:[^@/\s]+@)?([^/]+)\/(.+)$/.exec(trimmed);
+  if (httpsMatch !== null) {
+    const host = (httpsMatch[1] ?? "").toLowerCase();
+    const path = (httpsMatch[2] ?? "").replace(/^\/+/, "").replace(/\/(?:pull|pulls|merge_requests).*$/, "");
+    const provider: ProviderKind = host.includes("gitlab") ? "gitlab" : host.includes("github") ? "github" : fallbackProvider;
+    return { provider, host: normalizeSelectionHost(provider, host), repository: path };
+  }
+  const sshMatch = /^[^@/\s]+@([^:/]+):(.+)$/.exec(trimmed);
+  if (sshMatch !== null) {
+    const host = (sshMatch[1] ?? "").toLowerCase();
+    const path = (sshMatch[2] ?? "").replace(/^\/+/, "");
+    const provider: ProviderKind = host.includes("gitlab") ? "gitlab" : host.includes("github") ? "github" : fallbackProvider;
+    return { provider, host: normalizeSelectionHost(provider, host), repository: path };
+  }
+  return { provider: fallbackProvider, host: null, repository: trimmed };
+}
+
+function providerShortLabel(provider: ProviderKind, host: string | null): string {
+  if (host != null && host.length > 0) return host;
+  return provider === "gitlab" ? "GL" : "GH";
+}
+
+function RepoPicker(props: {
+  selection: RepoSelection;
+  detectedRepo: RepoSelection | null;
+  repositories: readonly UiRememberedRepo[];
+  loading: boolean;
+  onSelect: (next: RepoSelection) => void;
+  onForget: (repo: UiRememberedRepo) => void;
+  onOpen: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [activeIndex, setActiveIndex] = useState(0);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (containerRef.current != null && !containerRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [open]);
+
+  useEffect(() => {
+    if (open) {
+      setQuery("");
+      setActiveIndex(0);
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }
+  }, [open]);
+
+  const options = useMemo<PickerOption[]>(() => {
+    const q = query.trim().toLowerCase();
+    const seen = new Set<string>();
+    const list: PickerOption[] = [];
+
+    const matchesQuery = (repo: string, projectName: string | null, provider: ProviderKind, host: string | null): boolean => {
+      if (q.length === 0) return true;
+      const haystack = `${repo} ${projectName ?? ""} ${provider} ${host ?? ""}`.toLowerCase();
+      return q.split(/\s+/).every((token) => haystack.includes(token));
+    };
+
+    if (props.detectedRepo != null) {
+      const key = repoKeyOf(props.detectedRepo);
+      const matchingKnown = props.repositories.find((entry) => repoKeyOf(entry) === key);
+      if (matchesQuery(props.detectedRepo.repository, matchingKnown?.projectName ?? null, props.detectedRepo.provider, props.detectedRepo.host)) {
+        seen.add(key);
+        list.push({
+          key: `current:${key}`,
+          group: "current",
+          selection: props.detectedRepo,
+          label: props.detectedRepo.repository,
+          meta: "this thread",
+          repo: matchingKnown,
+        });
+      }
+    }
+
+    for (const repo of props.repositories) {
+      const key = repoKeyOf(repo);
+      if (seen.has(key)) continue;
+      if (!matchesQuery(repo.repository, repo.projectName, repo.provider, repo.host)) continue;
+      seen.add(key);
+      const timeLabel =
+        repo.source === "contributed" && repo.contributedAt != null
+          ? formatRelativeTime(new Date(repo.contributedAt).toISOString())
+          : repo.source === "recent" && repo.lastUsedAt > 0
+            ? formatRelativeTime(new Date(repo.lastUsedAt).toISOString())
+            : null;
+      const meta =
+        repo.source === "project"
+          ? repo.projectName && repo.projectName.toLowerCase() !== repo.repository.split("/").pop()?.toLowerCase()
+            ? repo.projectName
+            : "project"
+          : timeLabel;
+      list.push({
+        key: `${repo.source}:${key}`,
+        group: repo.source,
+        selection: {
+          provider: repo.provider,
+          host: normalizeSelectionHost(repo.provider, repo.host),
+          repository: repo.repository,
+        },
+        label: repo.repository,
+        meta,
+        repo,
+      });
+    }
+
+    const trimmed = query.trim();
+    if (trimmed.length > 0) {
+      const looksGitlab = trimmed.toLowerCase().includes("gitlab");
+      const firstProvider: ProviderKind = looksGitlab ? "gitlab" : "github";
+      const secondProvider: ProviderKind = looksGitlab ? "github" : "gitlab";
+      for (const provider of [firstProvider, secondProvider] as const) {
+        const parsed = parseCustomRepoInput(trimmed, provider);
+        if (parsed == null || parsed.repository.length === 0) continue;
+        const key = repoKeyOf(parsed);
+        if (seen.has(key)) continue;
+        // If user pasted a URL that explicitly named a provider, only offer that one.
+        if ((trimmed.startsWith("http") || trimmed.includes("@")) && parsed.provider !== provider) continue;
+        seen.add(key);
+        list.push({
+          key: `custom:${key}`,
+          group: "custom",
+          selection: parsed,
+          label: parsed.repository,
+          meta: `Open on ${parsed.provider === "gitlab" ? "GitLab" : "GitHub"}`,
+        });
+      }
+    }
+
+    return list;
+  }, [props.detectedRepo, props.repositories, query]);
+
+  const clampedIndex = options.length > 0 ? Math.min(activeIndex, options.length - 1) : 0;
+
+  const grouped = useMemo(() => {
+    const order: { id: PickerOption["group"]; heading: string }[] = [
+      { id: "current", heading: "Current checkout" },
+      { id: "contributed", heading: "Contributed" },
+      { id: "recent", heading: "Recent" },
+      { id: "project", heading: "BB Projects" },
+      { id: "custom", heading: "Load repository" },
+    ];
+    return order
+      .map((section) => ({
+        ...section,
+        items: options
+          .map((option, flatIndex) => ({ option, flatIndex }))
+          .filter((entry) => entry.option.group === section.id),
+      }))
+      .filter((section) => section.items.length > 0);
+  }, [options]);
+
+  const activeKey = props.selection.repository.length > 0 ? repoKeyOf(props.selection) : null;
+  const isCurrent =
+    props.detectedRepo != null && activeKey != null && repoKeyOf(props.detectedRepo) === activeKey;
+
+  const commit = (next: RepoSelection) => {
+    setOpen(false);
+    props.onSelect(next);
+  };
+
+  return (
+    <div ref={containerRef} className="relative min-w-0 flex-1">
+      <button
+        type="button"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label="Select repository"
+        className={`${INPUT_BASE} flex w-full items-center justify-between gap-2 text-left transition-colors hover:bg-accent/40`}
+        onClick={() => {
+          const next = !open;
+          setOpen(next);
+          if (next) props.onOpen();
+        }}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          {props.selection.repository.length > 0 ? (
+            <>
+              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground">
+                {providerShortLabel(props.selection.provider, props.selection.host)}
+              </span>
+              {isCurrent && <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" aria-hidden />}
+              <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
+                {props.selection.repository}
+              </span>
+            </>
+          ) : (
+            <span className="truncate text-xs text-muted-foreground">
+              {props.loading ? "Loading repositories…" : "Select repository…"}
+            </span>
+          )}
+        </div>
+        <Icon
+          name="ChevronDown"
+          fallback="ChevronRight"
+          className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${open ? "rotate-180" : ""}`}
+          aria-hidden
+        />
+      </button>
+
+      {open && (
+        <div
+          role="listbox"
+          className="absolute right-0 left-0 top-full z-50 mt-1 overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-lg"
+        >
+          <div className="relative border-b border-border p-1.5">
+            <Icon
+              name="Search"
+              className="pointer-events-none absolute top-1/2 left-3.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+              aria-hidden
+            />
+            <input
+              ref={inputRef}
+              aria-label="Search repositories or enter owner/name"
+              placeholder="Search repos or type owner/name…"
+              className="w-full rounded-md bg-transparent py-1 pr-2 pl-7 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setActiveIndex(0);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  setActiveIndex((prev) => (options.length > 0 ? (prev + 1) % options.length : 0));
+                } else if (event.key === "ArrowUp") {
+                  event.preventDefault();
+                  setActiveIndex((prev) => (options.length > 0 ? (prev - 1 + options.length) % options.length : 0));
+                } else if (event.key === "Enter") {
+                  event.preventDefault();
+                  const picked = options[clampedIndex];
+                  if (picked != null) commit(picked.selection);
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  setOpen(false);
+                }
+              }}
+            />
+          </div>
+
+          <div className="max-h-72 overflow-y-auto py-1">
+            {grouped.length === 0 ? (
+              <p className="px-3 py-4 text-center text-xs text-muted-foreground">
+                Type <code className="rounded bg-muted px-1 font-mono">owner/name</code> (GitHub) or{" "}
+                <code className="rounded bg-muted px-1 font-mono">group/project</code> (GitLab) and press Enter.
+              </p>
+            ) : (
+              grouped.map((section) => (
+                <div key={section.id} className="py-0.5">
+                  <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    {section.heading}
+                  </div>
+                  {section.items.map(({ option, flatIndex }) => {
+                    const isHighlighted = flatIndex === clampedIndex;
+                    const isSelected = activeKey != null && repoKeyOf(option.selection) === activeKey;
+                    const canForget =
+                      option.repo != null && (option.group === "contributed" || option.group === "recent");
+                    return (
+                      <div
+                        key={option.key}
+                        role="option"
+                        aria-selected={isSelected}
+                        className={`group flex items-center gap-2 px-2.5 py-1.5 text-xs transition-colors ${
+                          isHighlighted ? "bg-accent text-accent-foreground" : "hover:bg-accent/60"
+                        }`}
+                        onMouseEnter={() => setActiveIndex(flatIndex)}
+                      >
+                        <button
+                          type="button"
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left focus:outline-none"
+                          onClick={() => commit(option.selection)}
+                        >
+                          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                            {providerShortLabel(option.selection.provider, option.selection.host)}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate font-mono">{option.label}</span>
+                          {option.meta != null && (
+                            <span className="shrink-0 text-[10px] text-muted-foreground">{option.meta}</span>
+                          )}
+                          {isSelected && (
+                            <Icon name="Check" className="size-3.5 shrink-0 text-primary" aria-hidden />
+                          )}
+                        </button>
+                        {canForget && option.repo != null && (
+                          <button
+                            type="button"
+                            title={`Forget ${option.label}`}
+                            aria-label={`Forget ${option.label}`}
+                            className="shrink-0 rounded p-0.5 text-muted-foreground opacity-60 transition-opacity hover:bg-destructive/15 hover:text-destructive group-hover:opacity-100"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              props.onForget(option.repo!);
+                            }}
+                          >
+                            <Icon name="X" className="size-3" aria-hidden />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
       )}
     </div>
   );

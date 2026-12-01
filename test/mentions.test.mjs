@@ -298,6 +298,130 @@ test("# mention provider formats GitLab merge requests and resolves via glab", a
   await harness.lifecycle.dispose();
 });
 
+test("remembers contributed/recent repos in KV across reloads, merges BB projects, supports forget, and powers cross-repo # mentions", async () => {
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "merge-requests",
+    sdk: {
+      system: {
+        config: async () => ({ primaryHostId: "host_primary" }),
+      },
+      projects: {
+        list: async () => [
+          {
+            id: "proj_api",
+            name: "predoc-api",
+            kind: "standard",
+            gitRemoteUrl: "git@github.com:predoc/predoc-api.git",
+            sources: [],
+            createdAt: 1000,
+            defaultExecutionOptions: null,
+          },
+          {
+            id: "proj_mr",
+            name: "bb-plugin-merge-requests",
+            kind: "standard",
+            gitRemoteUrl: "https://github.com/mgfrantz/bb-plugin-merge-requests.git",
+            sources: [],
+            createdAt: 900,
+            defaultExecutionOptions: null,
+          },
+        ],
+      },
+      threads: {
+        get: async ({ threadId }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: "proj_personal",
+            environmentId: null,
+          }),
+      },
+    },
+    experimental_callHostRpc: async ({ input }) => {
+      if (input.tool === "gh" && input.args.includes("comment")) {
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (input.tool === "gh" && input.args.includes("list")) {
+        const repoIdx = input.args.indexOf("-R");
+        const repo = repoIdx >= 0 ? input.args[repoIdx + 1] : "";
+        if (repo === "predoc/predoc-api") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              {
+                number: 42,
+                title: "Fix batch ingestion timeout",
+                url: "https://github.com/predoc/predoc-api/pull/42",
+                state: "OPEN",
+                isDraft: false,
+                headRefName: "fix/timeout",
+                baseRefName: "main",
+                author: { login: "mgfrantz" },
+                updatedAt: "2026-11-30T23:50:00Z",
+              },
+            ]),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: JSON.stringify(SAMPLE_PRS), stderr: "" };
+      }
+      throw new Error(`Unexpected exec: ${JSON.stringify(input)}`);
+    },
+  });
+
+  await plugin(bb);
+
+  // Contribute to mgfrantz/bb-plugin-merge-requests via mr_comment tool.
+  await harness.behavior.callAgentTool("mr_comment", {
+    github: "mgfrantz/bb-plugin-merge-requests",
+    number: 2,
+    body: "Looks great!",
+  });
+
+  // View/list a second repo outside BB projects via RPC.
+  await harness.behavior.callRpc("list", {
+    github: "acme/extra-tool",
+    state: "open",
+    limit: 10,
+  });
+
+  // Reload the plugin to verify KV persistence across restarts/reloads.
+  const reloaded = await harness.lifecycle.reload(plugin);
+
+  const reposResult = await reloaded.harness.behavior.callRpc("repositories", null);
+  assert.equal(reposResult.current, null);
+  assert.deepEqual(
+    reposResult.repositories.map((r) => ({ repository: r.repository, source: r.source, projectName: r.projectName })),
+    [
+      { repository: "mgfrantz/bb-plugin-merge-requests", source: "contributed", projectName: "bb-plugin-merge-requests" },
+      { repository: "acme/extra-tool", source: "recent", projectName: null },
+      { repository: "predoc/predoc-api", source: "project", projectName: "predoc-api" },
+    ],
+  );
+
+  // In a thread with no git checkout, `#` falls back to remembered repos with repo-prefixed titles.
+  const provider = reloaded.harness.registrations.mentionProviders[0];
+  const fallbackItems = await provider.search({
+    trigger: "#",
+    query: "42",
+    projectId: null,
+    threadId: "thr_empty",
+  });
+  assert.equal(fallbackItems.length, 1);
+  assert.match(fallbackItems[0].title, /^predoc-api#42 Fix batch ingestion timeout/);
+
+  // Forgetting acme/extra-tool removes it from the remembered list.
+  const forgot = await reloaded.harness.behavior.callRpc("forgetRepository", {
+    provider: "github",
+    host: null,
+    repository: "acme/extra-tool",
+  });
+  assert.equal(forgot.removed, true);
+  const afterForget = await reloaded.harness.behavior.callRpc("repositories", null);
+  assert.ok(!afterForget.repositories.some((r) => r.repository === "acme/extra-tool"));
+
+  await reloaded.harness.lifecycle.dispose();
+});
+
 test("package uses only public SDK imports", async () => {
   const scan = await experimental_scanPublicSdkOnly(PACKAGE_ROOT, {
     allow: [/^react$/, /^sonner$/],

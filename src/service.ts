@@ -25,6 +25,8 @@ export interface ServiceContext {
   readonly projectId?: string | null;
   readonly hostId?: string | null;
   readonly cwd?: string | null;
+  /** Optional observer invoked after a repository target is resolved for an operation. */
+  readonly onTargetUsed?: ((target: RepoTarget, contributed: boolean) => void | Promise<void>) | undefined;
 }
 
 export interface DetectedRepo {
@@ -118,12 +120,14 @@ export class MrService {
     };
   }
 
-  private async target(input: TargetInput): Promise<RepoTarget> {
+  private async target(input: TargetInput, contributed = false): Promise<RepoTarget> {
     const runner = await this.runner();
-    return await resolveTarget(
+    const resolved = await resolveTarget(
       { github: input.github, gitlab: input.gitlab, host: input.host, cwd: this.context.cwd ?? undefined },
       this.detectionDeps(runner),
     );
+    await this.context.onTargetUsed?.(resolved, contributed);
+    return resolved;
   }
 
   private async github(target: RepoTarget): Promise<GitHubProvider> {
@@ -341,7 +345,7 @@ export class MrService {
   }
 
   async create(input: TargetInput & CreateInput): Promise<CrSummary> {
-    const target = await this.target(input);
+    const target = await this.target(input, true);
     if (target.provider === "github") {
       // gh derives title and body from the branch's commits itself.
       if (input.title == null && !input.fill) {
@@ -415,7 +419,7 @@ export class MrService {
   }
 
   async comment(input: TargetInput & { number: number; body: string }): Promise<void> {
-    const target = await this.target(input);
+    const target = await this.target(input, true);
     if (target.provider === "github") {
       return await (await this.github(target)).comment(target, input.number, input.body);
     }
@@ -423,7 +427,7 @@ export class MrService {
   }
 
   async review(input: TargetInput & { number: number } & ReviewInput): Promise<void> {
-    const target = await this.target(input);
+    const target = await this.target(input, true);
     if (input.verdict === "request-changes") {
       await this.requireCapability(target, "requestChanges", "requesting changes");
     }
@@ -434,7 +438,7 @@ export class MrService {
   }
 
   async merge(input: TargetInput & { number: number } & MergeInput): Promise<CrSummary> {
-    const target = await this.target(input);
+    const target = await this.target(input, true);
     const capabilities = this.capabilities(target);
     if (!capabilities.mergeMethods.includes(input.method) && !(input.auto === true || input.disableAuto === true)) {
       throw new MrError(
@@ -463,7 +467,7 @@ export class MrService {
   async setState(
     input: TargetInput & { number: number; action: "ready" | "draft" | "close" | "reopen"; comment?: string | undefined },
   ): Promise<CrSummary> {
-    const target = await this.target(input);
+    const target = await this.target(input, true);
     if (input.action === "ready" || input.action === "draft") {
       await this.requireCapability(target, "readyDraft", "draft/ready");
     }
@@ -474,7 +478,7 @@ export class MrService {
   }
 
   async setLabels(input: TargetInput & { number: number } & TagInput): Promise<CrSummary> {
-    const target = await this.target(input);
+    const target = await this.target(input, true);
     if (target.provider === "github") {
       return await (await this.github(target)).setLabels(target, input.number, input);
     }
@@ -490,7 +494,7 @@ export class MrService {
   }
 
   async updateBranch(input: TargetInput & { number: number }): Promise<void> {
-    const target = await this.target(input);
+    const target = await this.target(input, true);
     await this.requireCapability(target, "updateBranch", "updating the branch");
     if (target.provider === "github") {
       return await (await this.github(target)).updateBranch(target, input.number);
@@ -499,7 +503,7 @@ export class MrService {
   }
 
   async revert(input: TargetInput & { number: number }): Promise<CrSummary> {
-    const target = await this.target(input);
+    const target = await this.target(input, true);
     await this.requireCapability(target, "revert", "reverting");
     return await (await this.github(target)).revert(target, input.number);
   }

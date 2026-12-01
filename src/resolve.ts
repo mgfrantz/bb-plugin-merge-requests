@@ -126,12 +126,14 @@ async function detectProvider(
 ): Promise<ProviderKind> {
   const normalized = host.toLowerCase();
   if (normalized === "github.com" || /\.github\.com$/i.test(normalized)) return "github";
-  if (normalized === "gitlab.com") return "gitlab";
-  // Private instances: a host that glab is authenticated to is GitLab.
+  if (normalized === "gitlab.com" || /\.gitlab\.com$/i.test(normalized)) return "gitlab";
+  // Private instances: check authenticated CLI hosts first, then conventional hostnames.
   const glabHosts = await deps.glabHosts();
   if (glabHosts.some((candidate) => candidate.toLowerCase() === normalized)) return "gitlab";
   const ghHosts = await deps.ghHosts();
   if (ghHosts.some((candidate) => candidate.toLowerCase() === normalized)) return "github";
+  if (/(^|\.)gitlab\./i.test(normalized)) return "gitlab";
+  if (/(^|\.)github\./i.test(normalized)) return "github";
   throw new MrError(
     `The host "${host}" is neither github.com nor a GitLab host that glab is logged in to. ` +
       "Pass --github owner/name or --gitlab group/project to say which it is.",

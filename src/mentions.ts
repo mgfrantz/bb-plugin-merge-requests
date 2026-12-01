@@ -7,7 +7,9 @@ import type {
   PluginMentionItem,
   PluginMentionSearchContext,
 } from "@get-bb/plugin-sdk";
+import { resolveHostId } from "./exec.js";
 import { detailText } from "./format.js";
+import { repoIdentityKey, type RepoHistoryStore } from "./repo-history.js";
 import { MrService, type DetectedRepo } from "./service.js";
 import type { CrDetail, CrMentionCandidate, CrSummary, ProviderKind, RepoTarget } from "./types.js";
 
@@ -111,15 +113,17 @@ export function rankAndFilterCandidates(
 
   for (const candidate of candidates) {
     const numberStr = String(candidate.number);
+    const repoLower = candidate.repository.toLowerCase();
+    const repoShort = repoLower.includes("/") ? repoLower.slice(repoLower.lastIndexOf("/") + 1) : repoLower;
     const titleLower = candidate.title.toLowerCase();
     const headLower = candidate.headBranch.toLowerCase();
     const baseLower = candidate.baseBranch.toLowerCase();
     const authorLower = (candidate.author ?? "").toLowerCase();
     const stateLower = candidate.state === "open" && candidate.isDraft ? "draft open" : candidate.state;
-    const haystack = `#${numberStr} !${numberStr} ${numberStr} ${titleLower} ${headLower} ${baseLower} ${authorLower} ${stateLower}`;
+    const haystack = `#${numberStr} !${numberStr} ${numberStr} ${repoLower} ${repoShort}#${numberStr} ${repoLower}#${numberStr} ${titleLower} ${headLower} ${baseLower} ${authorLower} ${stateLower}`;
 
     let score = 0;
-    if (numberStr === normalized) {
+    if (numberStr === normalized || `${repoShort}#${numberStr}` === normalized || `${repoLower}#${numberStr}` === normalized) {
       score = 1_000;
     } else if (numberStr.startsWith(normalized)) {
       score = 800;
@@ -129,6 +133,8 @@ export function rankAndFilterCandidates(
       score = 550;
     } else if (headLower.includes(normalized)) {
       score = 450;
+    } else if (repoShort.includes(normalized) || repoLower.includes(normalized)) {
+      score = 400;
     } else if (authorLower.length > 0 && authorLower.includes(normalized)) {
       score = 350;
     } else if (tokens.length > 0 && tokens.every((token) => haystack.includes(token))) {
@@ -153,14 +159,20 @@ export function formatMentionItem(
   candidate: CrMentionCandidate,
   target: RepoTarget,
   hostId: string | null,
+  options: { includeRepoPrefix?: boolean } = {},
 ): PluginMentionItem {
   const sigil = candidate.provider === "gitlab" ? "!" : "#";
+  const repoShort = candidate.repository.includes("/")
+    ? candidate.repository.slice(candidate.repository.lastIndexOf("/") + 1)
+    : candidate.repository;
+  const refPrefix = options.includeRepoPrefix ? `${repoShort}${sigil}${candidate.number}` : `${sigil}${candidate.number}`;
   const stateLabel = candidate.state === "open" && candidate.isDraft ? "draft" : candidate.state;
   const branchSpan =
     candidate.headBranch.length > 0 && candidate.baseBranch.length > 0
       ? `${candidate.headBranch} → ${candidate.baseBranch}`
       : candidate.headBranch || null;
   const subtitleParts = [
+    options.includeRepoPrefix ? candidate.repository : null,
     stateLabel,
     branchSpan,
     candidate.author != null ? `@${candidate.author}` : null,
@@ -174,7 +186,7 @@ export function formatMentionItem(
       number: candidate.number,
       hostId,
     }),
-    title: `${sigil}${candidate.number} ${truncate(candidate.title, 72)}`,
+    title: `${refPrefix} ${truncate(candidate.title, options.includeRepoPrefix ? 60 : 72)}`,
     subtitle: subtitleParts.join(" · "),
     icon: candidate.state === "merged" ? "GitMerge" : "GitPullRequest",
   };
@@ -242,6 +254,7 @@ export class MrMentionProvider {
   constructor(
     private readonly bb: BbPluginApi,
     private readonly getCliPaths: () => Promise<Partial<Record<"gh" | "glab", string>>>,
+    private readonly repoHistory?: RepoHistoryStore,
   ) {}
 
   /** Remember a repository explicitly opened in a thread's Merge Requests panel. */
@@ -301,10 +314,76 @@ export class MrMentionProvider {
 
   async search(ctx: PluginMentionSearchContext): Promise<PluginMentionItem[]> {
     const detected = await this.resolveTargetForContext(ctx.threadId, ctx.projectId);
-    if (detected === null) return [];
-
-    const candidates = await this.getCandidates(detected);
     const cleanedQuery = ctx.query.trim().replace(/^[#!]+/, "");
+
+    if (detected !== null) {
+      // Check if the user is explicitly targeting another remembered repo, e.g.
+      // `#other-repo#5` or `#other-repo` where `other-repo` is in history.
+      const crossRepo = await this.matchCrossRepoQuery(cleanedQuery, detected);
+      if (crossRepo !== null) {
+        const items = await this.searchOneRepo(crossRepo.detected, crossRepo.innerQuery, true);
+        if (items.length > 0) return items;
+      }
+
+      const localItems = await this.searchOneRepo(detected, cleanedQuery, false);
+      if (localItems.length > 0 || cleanedQuery.length === 0) return localItems;
+
+      // Zero local matches for a non-empty query: see if a remembered repo matches.
+      const fallbackCross = await this.matchCrossRepoQuery(cleanedQuery, detected, true);
+      if (fallbackCross !== null) {
+        return await this.searchOneRepo(fallbackCross.detected, fallbackCross.innerQuery, true);
+      }
+      return [];
+    }
+
+    // No current checkout repo: fall back to recently contributed/used repos
+    // across all threads so `#` still auto-populates useful PRs/MRs.
+    if (this.repoHistory === undefined) return [];
+    const recent = await this.repoHistory.recentTargets(3);
+    if (recent.length === 0) return [];
+
+    let hostId: string;
+    try {
+      hostId = await resolveHostId(this.bb, ctx.threadId);
+    } catch {
+      return [];
+    }
+
+    const targets = recent.map((target) => ({ target, hostId }));
+    const results = await Promise.all(
+      targets.map(async (entry) => {
+        try {
+          const items = await this.getCandidates(entry);
+          return items.map((candidate) => ({ candidate, detected: entry }));
+        } catch {
+          return [];
+        }
+      }),
+    );
+
+    const flat = results.flat();
+    const targetByRepo = new Map<string, DetectedRepo>();
+    for (const entry of targets) {
+      targetByRepo.set(`${entry.target.provider}|${entry.target.repository.toLowerCase()}`, entry);
+    }
+
+    const ranked = rankAndFilterCandidates(
+      flat.map((entry) => entry.candidate),
+      cleanedQuery,
+      MENTION_RESULT_LIMIT,
+    );
+    return ranked.map((candidate) => {
+      const owner = targetByRepo.get(`${candidate.provider}|${candidate.repository.toLowerCase()}`) ?? targets[0]!;
+      return formatMentionItem(candidate, owner.target, owner.hostId, { includeRepoPrefix: true });
+    });
+  }
+
+  private async searchOneRepo(
+    detected: DetectedRepo,
+    cleanedQuery: string,
+    includeRepoPrefix: boolean,
+  ): Promise<PluginMentionItem[]> {
+    const candidates = await this.getCandidates(detected);
     let pool = candidates;
 
     // If the user typed an explicit PR/MR number not present in the top 50,
@@ -322,7 +401,40 @@ export class MrMentionProvider {
     }
 
     const ranked = rankAndFilterCandidates(pool, cleanedQuery, MENTION_RESULT_LIMIT);
-    return ranked.map((candidate) => formatMentionItem(candidate, detected.target, detected.hostId));
+    return ranked.map((candidate) =>
+      formatMentionItem(candidate, detected.target, detected.hostId, { includeRepoPrefix }),
+    );
+  }
+
+  private async matchCrossRepoQuery(
+    cleanedQuery: string,
+    current: DetectedRepo,
+    loose = false,
+  ): Promise<{ detected: DetectedRepo; innerQuery: string } | null> {
+    if (this.repoHistory === undefined || cleanedQuery.length < 2) return null;
+    const explicitMatch = /^([^#!\s]+)[#!](.*)$/.exec(cleanedQuery);
+    const repoTerm = (explicitMatch ? explicitMatch[1] : cleanedQuery)?.toLowerCase() ?? "";
+    const innerQuery = explicitMatch ? (explicitMatch[2] ?? "").trim() : "";
+
+    // Without an explicit `repo#query` or slash, only match other repos loosely when local returned nothing.
+    if (!explicitMatch && !repoTerm.includes("/") && !loose) return null;
+
+    const all = await this.repoHistory.listAll({ includeProjects: true });
+    const currentKey = repoIdentityKey(current.target);
+    const match = all.find((entry) => {
+      if (repoIdentityKey(entry) === currentKey) return false;
+      const full = entry.repository.toLowerCase();
+      const short = full.includes("/") ? full.slice(full.lastIndexOf("/") + 1) : full;
+      return full === repoTerm || short === repoTerm || (repoTerm.length >= 3 && (short.includes(repoTerm) || full.includes(repoTerm)));
+    });
+    if (match === undefined) return null;
+    return {
+      detected: {
+        hostId: current.hostId,
+        target: { provider: match.provider, host: match.host, repository: match.repository },
+      },
+      innerQuery,
+    };
   }
 
   async resolve(itemId: string): Promise<{ context: string }> {
@@ -344,6 +456,10 @@ export class MrMentionProvider {
       withComments: 20,
       withDiff: false,
     });
+    void this.repoHistory?.record(
+      { provider: ref.provider, host: ref.host, repository: ref.repository },
+      { contributed: false },
+    );
     return { context: formatResolvedMentionContext(detail) };
   }
 
@@ -370,6 +486,10 @@ export class MrMentionProvider {
           preferredRepository: remembered?.target.repository ?? null,
           timeoutMs: 2_500,
         })) ?? remembered;
+
+      if (detected !== null) {
+        void this.repoHistory?.record(detected.target, { contributed: false });
+      }
 
       this.targetCache.set(key, {
         value: detected,
