@@ -16,6 +16,7 @@ import type {
   CrMergeMethod,
   CrSummary,
   ProviderCapabilities,
+  ProviderKind,
   RepoTarget,
   ToolAuth,
 } from "./types.js";
@@ -32,6 +33,30 @@ export interface ServiceContext {
 export interface DetectedRepo {
   readonly target: RepoTarget;
   readonly hostId: string;
+}
+
+export interface CheckoutContext {
+  readonly hostId: string;
+  readonly cwd: string;
+  readonly environmentId: string | null;
+  readonly isEnvironmentRoot: boolean;
+  readonly threadTitle: string | null;
+  readonly target: RepoTarget;
+}
+
+function normalizeCompareHost(provider: ProviderKind, host: string | null | undefined): string {
+  const trimmed = host?.trim().toLowerCase() ?? "";
+  if (trimmed.length === 0) return provider === "github" ? "github.com" : "gitlab.com";
+  return trimmed;
+}
+
+function sameRepoTarget(a: RepoTarget, b: RepoTarget): boolean {
+  return (
+    a.provider === b.provider &&
+    normalizeCompareHost(a.provider, a.host) === normalizeCompareHost(b.provider, b.host) &&
+    a.repository.trim().replace(/\.git$/, "").toLowerCase() ===
+      b.repository.trim().replace(/\.git$/, "").toLowerCase()
+  );
 }
 
 export interface ListInput {
@@ -89,6 +114,10 @@ export class MrService {
 
   private async runner(): Promise<HostRunner> {
     return await this.runnerPromise;
+  }
+
+  runnerForHost(hostId: string): HostRunner {
+    return new HostRunner(this.bb, hostId, this.paths);
   }
 
   private detectionDeps(runner: HostRunner, timeoutMs?: number) {
@@ -252,12 +281,12 @@ export class MrService {
     }
   }
 
-  private async detectChildRepo(
+  private async detectChildRepoWithPath(
     hostId: string,
     workspacePath: string,
     deps: ReturnType<MrService["detectionDeps"]>,
     preferredRepository?: string | null,
-  ): Promise<RepoTarget | null> {
+  ): Promise<{ target: RepoTarget; cwd: string } | null> {
     try {
       const listing = await this.bb.sdk.hosts.directory({ hostId, path: workspacePath });
       const candidates = listing.entries
@@ -265,25 +294,129 @@ export class MrService {
         .slice(0, 8);
       if (candidates.length === 0) return null;
       const results = await Promise.all(
-        candidates.map(async (entry): Promise<RepoTarget | null> => {
+        candidates.map(async (entry): Promise<{ target: RepoTarget; cwd: string } | null> => {
           try {
             const url = await deps.remoteUrl(entry.path);
             if (url == null) return null;
-            return await resolveTargetFromRemoteUrl(url, deps);
+            return { target: await resolveTargetFromRemoteUrl(url, deps), cwd: entry.path };
           } catch {
             return null;
           }
         }),
       );
-      const repos = results.filter((repo): repo is RepoTarget => repo !== null);
+      const repos = results.filter((repo): repo is { target: RepoTarget; cwd: string } => repo !== null);
       if (repos.length === 0) return null;
       if (preferredRepository != null && preferredRepository.length > 0) {
         const preferred = repos.find(
-          (repo) => repo.repository.toLowerCase() === preferredRepository.toLowerCase(),
+          (repo) => repo.target.repository.toLowerCase() === preferredRepository.toLowerCase(),
         );
         if (preferred != null) return preferred;
       }
       return repos[0] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async detectChildRepo(
+    hostId: string,
+    workspacePath: string,
+    deps: ReturnType<MrService["detectionDeps"]>,
+    preferredRepository?: string | null,
+  ): Promise<RepoTarget | null> {
+    return (await this.detectChildRepoWithPath(hostId, workspacePath, deps, preferredRepository))?.target ?? null;
+  }
+
+  /**
+   * Resolve the thread's live git checkout directory (either the environment
+   * root or a direct child repo inside a personal workspace), verifying it
+   * matches `preferredTarget` when given. Never throws.
+   */
+  async resolveCheckoutContext(preferredTarget?: TargetInput): Promise<CheckoutContext | null> {
+    try {
+      let explicitTarget: RepoTarget | null = null;
+      if (
+        (preferredTarget?.github != null && preferredTarget.github.trim().length > 0) ||
+        (preferredTarget?.gitlab != null && preferredTarget.gitlab.trim().length > 0)
+      ) {
+        try {
+          explicitTarget = await resolveTarget(
+            {
+              github: preferredTarget?.github,
+              gitlab: preferredTarget?.gitlab,
+              host: preferredTarget?.host,
+            },
+            this.detectionDeps(await this.runner()),
+          );
+        } catch {
+          return null;
+        }
+      }
+
+      let resolvedEnvironmentId: string | null = null;
+      let envHostId: string | null = this.context.hostId ?? null;
+      let envPath: string | null = this.context.cwd ?? null;
+      let threadTitle: string | null = null;
+
+      if (this.context.threadId != null && this.context.threadId.length > 0) {
+        try {
+          const thread = await this.bb.sdk.threads.get({ threadId: this.context.threadId });
+          resolvedEnvironmentId = thread.environmentId ?? null;
+          threadTitle = thread.title?.trim() || thread.titleFallback?.trim() || null;
+          if (thread.environmentId != null) {
+            const environment = await this.bb.sdk.environments.get({ environmentId: thread.environmentId });
+            envHostId ??= environment.hostId;
+            if (envPath == null || envPath.length === 0) envPath = environment.path;
+          }
+        } catch {
+          return null;
+        }
+      }
+
+      if (envPath == null || envPath.length === 0) return null;
+
+      const hostId = envHostId ?? (await this.hostIdPromise);
+      const runner = new HostRunner(this.bb, hostId, this.paths);
+      const deps = this.detectionDeps(runner, 4_000);
+
+      const directUrl = await deps.remoteUrl(envPath).catch(() => null);
+      if (directUrl != null) {
+        try {
+          const target = await resolveTargetFromRemoteUrl(directUrl, deps);
+          if (explicitTarget != null && !sameRepoTarget(target, explicitTarget)) {
+            return null;
+          }
+          return {
+            hostId,
+            cwd: envPath,
+            environmentId: resolvedEnvironmentId,
+            isEnvironmentRoot: true,
+            threadTitle,
+            target,
+          };
+        } catch {
+          return null;
+        }
+      }
+
+      const child = await this.detectChildRepoWithPath(
+        hostId,
+        envPath,
+        deps,
+        explicitTarget?.repository ?? null,
+      );
+      if (child == null) return null;
+      if (explicitTarget != null && !sameRepoTarget(child.target, explicitTarget)) {
+        return null;
+      }
+      return {
+        hostId,
+        cwd: child.cwd,
+        environmentId: resolvedEnvironmentId,
+        isEnvironmentRoot: false,
+        threadTitle,
+        target: child.target,
+      };
     } catch {
       return null;
     }
@@ -325,6 +458,13 @@ export class MrService {
       return await (await this.github(target)).list(target, input);
     }
     return await (await this.gitlab(target)).list(target, input);
+  }
+
+  async findOpenByHead(target: RepoTarget, headBranch: string): Promise<CrSummary | null> {
+    if (target.provider === "github") {
+      return await (await this.github(target)).findOpenByHead(target, headBranch);
+    }
+    return await (await this.gitlab(target)).findOpenByHead(target, headBranch);
   }
 
   async view(
@@ -392,29 +532,41 @@ export class MrService {
   }
 
   /** `--fill` for GitLab: title from the newest commit, body from the rest. */
-  private async fillCommits(): Promise<{ title: string; body: string } | null> {
+  private async fillCommits(baseRef?: string): Promise<{ title: string; body: string } | null> {
     const runner = await this.runner();
     const cwd = this.context.cwd;
     if (cwd == null || cwd.length === 0) return null;
-    const result = await runner.run({
-      tool: "git",
-      args: ["log", "--format=%s%n%b", "-n", "10", "HEAD"],
-      cwd,
-    });
+    const args =
+      baseRef != null && baseRef.length > 0
+        ? ["log", "--format=%x1e%s%x1f%b", "-n", "10", `${baseRef}..HEAD`]
+        : ["log", "--format=%x1e%s%x1f%b", "-n", "10", "HEAD"];
+    let result = await runner.run({ tool: "git", args, cwd });
+    if ((result.exitCode !== 0 || result.stdout.trim().length === 0) && baseRef != null) {
+      result = await runner.run({
+        tool: "git",
+        args: ["log", "--format=%x1e%s%x1f%b", "-n", "10", "HEAD"],
+        cwd,
+      });
+    }
     if (result.exitCode !== 0) return null;
     const entries = result.stdout
-      .split("\n\n")
+      .split("\x1e")
       .map((entry) => entry.trim())
       .filter((entry) => entry.length > 0);
     if (entries.length === 0) return null;
-    const [newestSubject, ...newestBody] = (entries[0] ?? "").split("\n");
-    const title = newestSubject?.trim() ?? "";
+    const [newestRaw, ...rest] = entries;
+    const [newestSubject = "", newestBodyRaw = ""] = (newestRaw ?? "").split("\x1f");
+    const title = newestSubject.trim();
     if (title.length === 0) return null;
-    const others = entries.slice(1).map((entry) => `- ${entry.split("\n")[0]?.trim() ?? ""}`);
-    const parts = [
-      ...newestBody.map((line) => line.trim()).filter((line) => line.length > 0),
-      ...others.filter((line) => line.length > 2),
-    ];
+    const newestBody = newestBodyRaw
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    const others = rest
+      .map((entry) => entry.split("\x1f")[0]?.trim() ?? "")
+      .filter((subject) => subject.length > 0)
+      .map((subject) => `- ${subject}`);
+    const parts = [...newestBody, ...others];
     return { title, body: parts.length > 0 ? parts.join("\n") : "" };
   }
 

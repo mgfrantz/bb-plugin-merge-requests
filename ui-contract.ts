@@ -99,6 +99,77 @@ const listInput = targetSchema.extend({
   limit: z.number().int().min(1).max(100),
 });
 
+const gitStackedActionSchema = z.enum(["commit", "push", "create_pr", "commit_push", "commit_push_pr"]);
+
+const checkoutFileChangeSchema = z.object({
+  path: z.string(),
+  status: z.enum(["M", "A", "D", "R", "C", "U", "??", "?"]),
+  insertions: z.number().int().min(0),
+  deletions: z.number().int().min(0),
+});
+
+const checkoutOpenCrSchema = z.object({
+  number: z.number().int(),
+  title: z.string(),
+  url: z.string(),
+  isDraft: z.boolean(),
+  baseBranch: z.string(),
+  headBranch: z.string(),
+});
+
+const checkoutStatusSchema = z.object({
+  isRepo: z.boolean(),
+  provider: z.enum(["github", "gitlab"]),
+  host: z.string().nullable(),
+  repository: z.string(),
+  branch: z.string().nullable(),
+  isUnborn: z.boolean(),
+  defaultBranch: z.string(),
+  isDefaultBranch: z.boolean(),
+  hasPrimaryRemote: z.boolean(),
+  primaryRemote: z.string().nullable(),
+  hasUpstream: z.boolean(),
+  upstreamRef: z.string().nullable(),
+  aheadCount: z.number().int().min(0),
+  behindCount: z.number().int().min(0),
+  aheadOfDefaultCount: z.number().int().min(0),
+  hasWorkingTreeChanges: z.boolean(),
+  workingTree: z.object({
+    files: z.array(checkoutFileChangeSchema),
+    fileCount: z.number().int().min(0),
+    insertions: z.number().int().min(0),
+    deletions: z.number().int().min(0),
+  }),
+  openCr: checkoutOpenCrSchema.nullable(),
+});
+
+const gitActionResultSchema = z.object({
+  action: gitStackedActionSchema,
+  branch: z.object({
+    status: z.enum(["created", "skipped_not_requested"]),
+    name: z.string().optional(),
+  }),
+  commit: z.object({
+    status: z.enum(["created", "skipped_no_changes", "skipped_not_requested"]),
+    commitSha: z.string().optional(),
+    subject: z.string().optional(),
+  }),
+  push: z.object({
+    status: z.enum(["pushed", "skipped_not_requested", "skipped_up_to_date"]),
+    branch: z.string().optional(),
+    upstreamBranch: z.string().optional(),
+    setUpstream: z.boolean().optional(),
+  }),
+  pr: z.object({
+    status: z.enum(["created", "opened_existing", "skipped_not_requested"]),
+    summary: summarySchema.optional(),
+  }),
+  toast: z.object({
+    title: z.string(),
+    description: z.string().optional(),
+  }),
+});
+
 export const uiContract = defineRpcContract({
   detect: {
     experimental_retryable: true,
@@ -195,6 +266,29 @@ export const uiContract = defineRpcContract({
     }),
     output: z.object({ summary: summarySchema }),
   },
+  checkoutStatus: {
+    experimental_retryable: true,
+    input: targetSchema.extend({
+      threadId: z.string().min(1).max(64),
+    }),
+    output: z.object({ status: checkoutStatusSchema.nullable() }),
+  },
+  runGitAction: {
+    input: targetSchema.extend({
+      threadId: z.string().min(1).max(64),
+      actionId: z.string().min(1).max(64).optional(),
+      action: gitStackedActionSchema,
+      commitMessage: z.string().max(10_000).optional(),
+      featureBranch: z.boolean().optional(),
+      branchName: z.string().max(200).optional(),
+      filePaths: z.array(z.string().min(1).max(4096)).min(1).max(500).optional(),
+      prTitle: z.string().max(1024).optional(),
+      prBody: z.string().max(65_536).optional(),
+      prBase: z.string().max(200).optional(),
+      draft: z.boolean().optional(),
+    }),
+    output: gitActionResultSchema,
+  },
 });
 
 export type UiContract = typeof uiContract;
@@ -205,3 +299,7 @@ export type UiLabel = z.infer<typeof labelSchema>;
 export type UiCheck = z.infer<typeof checkSchema>;
 export type UiTarget = z.infer<typeof targetSchema>;
 export type UiRememberedRepo = z.infer<typeof rememberedRepoSchema>;
+export type UiGitStackedAction = z.infer<typeof gitStackedActionSchema>;
+export type UiCheckoutFileChange = z.infer<typeof checkoutFileChangeSchema>;
+export type UiCheckoutStatus = z.infer<typeof checkoutStatusSchema>;
+export type UiGitActionResult = z.infer<typeof gitActionResultSchema>;

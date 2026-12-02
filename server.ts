@@ -9,6 +9,7 @@ import { z } from "zod";
 import { detailText, resultText, statusText, summariesText } from "./src/format.js";
 import { MrError } from "./src/errors.js";
 import { resolveHostId } from "./src/exec.js";
+import { readCheckoutStatus, runStackedGitAction } from "./src/git-workflow.js";
 import { MrMentionProvider } from "./src/mentions.js";
 import { RepoHistoryStore } from "./src/repo-history.js";
 import { MrService } from "./src/service.js";
@@ -120,6 +121,17 @@ export function announceChangeRequest(
 
 // Re-exported for tests; the plugin loader only consumes the default export.
 export { resolveHostId } from "./src/exec.js";
+export {
+  buildFallbackCommitMessage,
+  buildPrContentFromCommits,
+  formatCommitMessage,
+  parseCustomCommitMessage,
+  parseNumstatZ,
+  parsePorcelainV2Status,
+  resolveUniqueBranchName,
+  sanitizeFeatureBranchName,
+  summarizeGitActionResult,
+} from "./src/git-workflow.js";
 
 export default async function plugin(bb: BbPluginApi) {
   bb.log.info("loaded");
@@ -1094,6 +1106,47 @@ export default async function plugin(bb: BbPluginApi) {
         remove: input.remove,
       });
       return { summary };
+    },
+    checkoutStatus: async (input) => {
+      const service = makeService(bb, { threadId: input.threadId, cwd: null, paths: await cliPaths() });
+      const checkout = await service.resolveCheckoutContext({
+        github: input.github,
+        gitlab: input.gitlab,
+        host: input.host,
+      });
+      if (checkout === null) return { status: null };
+      return { status: await readCheckoutStatus(service, checkout) };
+    },
+    runGitAction: async (input) => {
+      const service = makeService(bb, { threadId: input.threadId, cwd: null, paths: await cliPaths() });
+      const checkout = await service.resolveCheckoutContext({
+        github: input.github,
+        gitlab: input.gitlab,
+        host: input.host,
+      });
+      if (checkout === null) {
+        throw new MrError(
+          "Could not find a git checkout matching this repository in the thread.",
+          "not-found",
+        );
+      }
+      const result = await runStackedGitAction(bb, service, checkout, {
+        threadId: input.threadId,
+        actionId: input.actionId,
+        action: input.action,
+        commitMessage: input.commitMessage,
+        featureBranch: input.featureBranch,
+        branchName: input.branchName,
+        filePaths: input.filePaths,
+        prTitle: input.prTitle,
+        prBody: input.prBody,
+        prBase: input.prBase,
+        draft: input.draft,
+      });
+      if (result.pr.summary != null) {
+        mentions.invalidateRepository(result.pr.summary.provider, result.pr.summary.repository);
+      }
+      return result;
     },
   });
 

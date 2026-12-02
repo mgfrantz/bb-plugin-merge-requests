@@ -282,6 +282,26 @@ export class GitHubProvider {
     return rows.map((row) => toSummary(target.repository, row));
   }
 
+  async findOpenByHead(target: RepoTarget, headBranch: string): Promise<CrSummary | null> {
+    const args = [
+      "pr",
+      "list",
+      "--state",
+      "open",
+      "--head",
+      headBranch,
+      "--limit",
+      "5",
+      "--json",
+      GH_LIST_FIELDS,
+    ];
+    const result = await this.gh(args, target);
+    if (result.exitCode !== 0) throw ghFailure("find open pull request for branch", result);
+    const rows = JSON.parse(result.stdout) as Raw[];
+    const summaries = rows.map((row) => toSummary(target.repository, row));
+    return summaries.find((row) => row.state === "open" && row.headBranch === headBranch) ?? null;
+  }
+
   async view(target: RepoTarget, number: number): Promise<CrDetail> {
     const result = await this.gh(["pr", "view", String(number), "--json", GH_VIEW_FIELDS], target);
     if (result.exitCode !== 0) throw ghFailure(`view ${ref(target, number)}`, result);
@@ -350,12 +370,16 @@ export class GitHubProvider {
   ): Promise<CrSummary> {
     const args = ["pr", "create"];
     if (input.title != null) args.push("--title", input.title);
-    if (input.body != null) args.push("--body-file", "-");
+    const passBodyStdin = !input.fill || input.body != null;
+    if (passBodyStdin) args.push("--body-file", "-");
     if (input.base != null) args.push("--base", input.base);
     if (input.head != null) args.push("--head", input.head);
     if (input.draft) args.push("--draft");
     if (input.fill) args.push("--fill");
-    const result = await this.gh(args, target, { stdin: input.body, slow: true });
+    const result = await this.gh(args, target, {
+      stdin: passBodyStdin ? (input.body ?? "") : undefined,
+      slow: true,
+    });
     if (result.exitCode !== 0) throw ghFailure("create the pull request", result);
     // gh prints the PR URL; fetch the full summary by finding that PR.
     const urlMatch = /https:\/\/\S+\/pull\/(\d+)/.exec(result.stdout);

@@ -262,6 +262,20 @@ export class GitLabProvider {
       .slice(0, input.limit);
   }
 
+  async findOpenByHead(target: RepoTarget, headBranch: string): Promise<CrSummary | null> {
+    const params = new URLSearchParams({
+      state: "opened",
+      source_branch: headBranch,
+      order_by: "updated_at",
+      sort: "desc",
+      per_page: "5",
+    });
+    const raw = await this.api(target, "GET", `${MR_PATH(target.repository)}?${params.toString()}`);
+    if (!Array.isArray(raw)) return null;
+    const summaries = (raw as Raw[]).map((row) => this.toSummary(target, row));
+    return summaries.find((row) => row.state === "open" && row.headBranch === headBranch) ?? null;
+  }
+
   async detail(target: RepoTarget, iid: number, options: { comments: number }): Promise<CrDetail> {
     const raw = await this.mrRaw(target, iid);
     const summary = this.toSummary(target, raw);

@@ -5,18 +5,23 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   useRpc,
   experimental_usePluginId as usePluginId,
+  experimental_useTabVisible as useTabVisible,
   experimental_Icon as Icon,
   type PluginNavPanelProps,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type {
   UiAuth,
+  UiCheckoutStatus,
   UiContract,
   UiDetail,
+  UiGitActionResult,
   UiRememberedRepo,
   UiSummary,
 } from "../../ui-contract.js";
 import { DetailView } from "./detail-view.js";
+import { GitActionsBar } from "./git-actions-bar.js";
+import { shouldShowCreateBar } from "./git-actions.logic.js";
 import { RepoPicker } from "./repo-picker.js";
 import {
   BTN_SECONDARY,
@@ -127,7 +132,11 @@ export function Panel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [wantDiff, setWantDiff] = useState(false);
+  const [checkoutStatus, setCheckoutStatus] = useState<UiCheckoutStatus | null>(null);
   const detailRequestId = useRef(0);
+  const checkoutRequestId = useRef(0);
+  const tabVisible = useTabVisible();
+  const prevTabVisible = useRef(tabVisible);
 
   const loadRepositories = useCallback(async (): Promise<{
     current: RepoSelection | null;
@@ -397,6 +406,66 @@ export function Panel({
     selection.repository.length > 0 &&
     repoKeyOf(detectedRepo) === repoKeyOf(selection);
 
+  const loadCheckoutStatus = useCallback(async () => {
+    if (
+      threadId == null ||
+      threadId.length === 0 ||
+      !isCurrentCheckout ||
+      selected != null ||
+      selection.repository.trim().length === 0
+    ) {
+      checkoutRequestId.current += 1;
+      setCheckoutStatus(null);
+      return;
+    }
+    const reqId = ++checkoutRequestId.current;
+    try {
+      const result = await retryTransient(() =>
+        rpc.call("checkoutStatus", {
+          ...targetOf(selection),
+          threadId,
+        }),
+      );
+      if (reqId !== checkoutRequestId.current) return;
+      setCheckoutStatus(result.status);
+    } catch {
+      if (reqId !== checkoutRequestId.current) return;
+      setCheckoutStatus(null);
+    }
+  }, [rpc, selection, threadId, isCurrentCheckout, selected]);
+
+  useEffect(() => {
+    void loadCheckoutStatus();
+  }, [loadCheckoutStatus]);
+
+  useEffect(() => {
+    const becameVisible = !prevTabVisible.current && tabVisible;
+    prevTabVisible.current = tabVisible;
+    if (!becameVisible) return;
+    if (selection.repository.trim().length > 0) {
+      void loadList();
+      void loadCheckoutStatus();
+    }
+  }, [tabVisible, selection.repository, loadList, loadCheckoutStatus]);
+
+  const handleGitActionComplete = useCallback(
+    (result: UiGitActionResult) => {
+      toast.success(
+        result.toast.title,
+        result.toast.description != null ? { description: result.toast.description } : undefined,
+      );
+      void loadList();
+      void loadCheckoutStatus();
+      void loadRepositories();
+      if (result.pr.summary != null) {
+        setDetail(null);
+        setWantDiff(false);
+        setSelected(result.pr.summary.number);
+      }
+    },
+    [loadList, loadCheckoutStatus, loadRepositories],
+  );
+
   return (
     <div className="flex h-full flex-col gap-3 overflow-y-auto p-3.5 text-sm text-foreground">
       {/* Repository picker & toolbar header */}
@@ -423,6 +492,7 @@ export function Panel({
             onClick={() => {
               if (selected != null) void loadDetail(selected, wantDiff);
               void loadList();
+              void loadCheckoutStatus();
               void loadRepositories();
             }}
           >
@@ -609,88 +679,108 @@ export function Panel({
             </button>
           </div>
         )
-      ) : loadingList && rows == null ? (
-        <ListSkeleton />
-      ) : filteredRows == null || filteredRows.length === 0 ? (
-        <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-muted/20 px-4 py-8 text-center">
-          <Icon name="GitPullRequest" fallback="GitMerge" className="size-6 text-muted-foreground" aria-hidden />
-          <p className="text-xs font-medium text-foreground">
-            {filterText.trim().length > 0
-              ? "No matching change requests"
-              : `No ${state === "all" ? "" : `${state} `}${selection.provider === "gitlab" ? "merge requests" : "pull requests"}`}
-          </p>
-          <div className="flex items-center gap-2">
-            {filterText.trim().length > 0 ? (
-              <button type="button" className={BTN_SECONDARY} onClick={() => setFilterText("")}>
-                Clear filter
-              </button>
-            ) : (
-              state !== "all" && (
-                <button type="button" className={BTN_SECONDARY} onClick={() => setState("all")}>
-                  Show all states
-                </button>
-              )
-            )}
-          </div>
-        </div>
       ) : (
-        <ul className="flex flex-col divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
-          {filteredRows.map((row) => (
-            <li key={row.number}>
-              <button
-                type="button"
-                className="flex w-full items-start gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-accent/50 focus-visible:bg-accent/60 focus-visible:outline-none"
-                onClick={() => openItem(row.number)}
-              >
-                <div className="mt-0.5">
-                  <StateIcon state={row.state} isDraft={row.isDraft} />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <span className="mr-1.5 font-mono text-xs text-muted-foreground">{shortRef(row)}</span>
-                      <span className="text-xs font-medium text-foreground">{row.title}</span>
+        <>
+          {threadId != null &&
+            isCurrentCheckout &&
+            (state === "open" || state === "all") &&
+            checkoutStatus != null &&
+            shouldShowCreateBar(checkoutStatus, rows) && (
+              <GitActionsBar
+                threadId={threadId}
+                selection={selection}
+                status={checkoutStatus}
+                busy={busy}
+                onActionStarted={() => setError(null)}
+                onActionComplete={handleGitActionComplete}
+                onActionFailed={(message) => setError(message)}
+              />
+            )}
+
+          {loadingList && rows == null ? (
+            <ListSkeleton />
+          ) : filteredRows == null || filteredRows.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-muted/20 px-4 py-8 text-center">
+              <Icon name="GitPullRequest" fallback="GitMerge" className="size-6 text-muted-foreground" aria-hidden />
+              <p className="text-xs font-medium text-foreground">
+                {filterText.trim().length > 0
+                  ? "No matching change requests"
+                  : `No ${state === "all" ? "" : `${state} `}${selection.provider === "gitlab" ? "merge requests" : "pull requests"}`}
+              </p>
+              <div className="flex items-center gap-2">
+                {filterText.trim().length > 0 ? (
+                  <button type="button" className={BTN_SECONDARY} onClick={() => setFilterText("")}>
+                    Clear filter
+                  </button>
+                ) : (
+                  state !== "all" && (
+                    <button type="button" className={BTN_SECONDARY} onClick={() => setState("all")}>
+                      Show all states
+                    </button>
+                  )
+                )}
+              </div>
+            </div>
+          ) : (
+            <ul className="flex flex-col divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
+              {filteredRows.map((row) => (
+                <li key={row.number}>
+                  <button
+                    type="button"
+                    className="flex w-full items-start gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-accent/50 focus-visible:bg-accent/60 focus-visible:outline-none"
+                    onClick={() => openItem(row.number)}
+                  >
+                    <div className="mt-0.5">
+                      <StateIcon state={row.state} isDraft={row.isDraft} />
                     </div>
-                    <DiffStatCounts additions={row.additions} deletions={row.deletions} className="shrink-0" />
-                  </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <span className="mr-1.5 font-mono text-xs text-muted-foreground">{shortRef(row)}</span>
+                          <span className="text-xs font-medium text-foreground">{row.title}</span>
+                        </div>
+                        <DiffStatCounts additions={row.additions} deletions={row.deletions} className="shrink-0" />
+                      </div>
 
-                  <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                    {row.isDraft && <StatusBadge tone="muted">Draft</StatusBadge>}
-                    <CiBadge state={row.checksState} />
-                    {row.reviewDecision === "approved" && (
-                      <StatusBadge tone="ok" icon="Check">Approved</StatusBadge>
-                    )}
-                    {row.reviewDecision === "changes-requested" && (
-                      <StatusBadge tone="bad">Changes requested</StatusBadge>
-                    )}
-                    {row.reviewDecision === "review-required" && (
-                      <StatusBadge tone="warn">Review required</StatusBadge>
-                    )}
-                    {row.mergeability === "conflicting" && (
-                      <StatusBadge tone="bad" icon="AlertCircle">Conflicts</StatusBadge>
-                    )}
-                    {row.autoMerge === true && (
-                      <StatusBadge tone="ok">Auto-merge</StatusBadge>
-                    )}
-                    {row.labels.map((label) => (
-                      <LabelChip key={label.name} label={label} />
-                    ))}
-                  </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        {row.isDraft && <StatusBadge tone="muted">Draft</StatusBadge>}
+                        <CiBadge state={row.checksState} />
+                        {row.reviewDecision === "approved" && (
+                          <StatusBadge tone="ok" icon="Check">Approved</StatusBadge>
+                        )}
+                        {row.reviewDecision === "changes-requested" && (
+                          <StatusBadge tone="bad">Changes requested</StatusBadge>
+                        )}
+                        {row.reviewDecision === "review-required" && (
+                          <StatusBadge tone="warn">Review required</StatusBadge>
+                        )}
+                        {row.mergeability === "conflicting" && (
+                          <StatusBadge tone="bad" icon="AlertCircle">Conflicts</StatusBadge>
+                        )}
+                        {row.autoMerge === true && (
+                          <StatusBadge tone="ok">Auto-merge</StatusBadge>
+                        )}
+                        {row.labels.map((label) => (
+                          <LabelChip key={label.name} label={label} />
+                        ))}
+                      </div>
 
-                  <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
-                    <span className="max-w-52 truncate rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[10px]">
-                      {row.headBranch} → {row.baseBranch}
-                    </span>
-                    {row.author != null && <span>@{row.author}</span>}
-                    {row.updatedAt.length > 0 && (
-                      <span title={row.updatedAt}>{formatRelativeTime(row.updatedAt)}</span>
-                    )}
-                  </div>
-                </div>
-              </button>
-            </li>
-          ))}
-        </ul>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+                        <span className="max-w-52 truncate rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[10px]">
+                          {row.headBranch} → {row.baseBranch}
+                        </span>
+                        {row.author != null && <span>@{row.author}</span>}
+                        {row.updatedAt.length > 0 && (
+                          <span title={row.updatedAt}>{formatRelativeTime(row.updatedAt)}</span>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
       )}
     </div>
   );
