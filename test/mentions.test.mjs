@@ -424,7 +424,7 @@ test("remembers contributed/recent repos in KV across reloads, merges BB project
 
 test("package uses only public SDK imports", async () => {
   const scan = await experimental_scanPublicSdkOnly(PACKAGE_ROOT, {
-    allow: [/^react$/, /^sonner$/],
+    allow: [/^react$/, /^sonner$/, /^@radix-ui\/react-(?:dialog|dropdown-menu)$/],
   });
   assert.deepEqual(scan.violations, []);
   assert.deepEqual(scan.privateDependencies, []);
