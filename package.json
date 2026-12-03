@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-merge-requests",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "keywords": [
     "bb-plugin",
@@ -25,7 +25,9 @@
     "server": "./server.ts",
     "app": "./app.tsx",
     "host": "./host.ts",
-    "skills": ["skills"]
+    "skills": [
+      "skills"
+    ]
   },
   "bbMarketplace": {
     "category": "code-and-reviews",
