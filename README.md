@@ -62,4 +62,16 @@ npm install --include=dev
 bb plugin build
 ```
 
+## Publishing
+
+Run `bb plugin publish --check` to validate the Marketplace listing locally.
+The command checks the plugin and prints publishing steps. The [BB Marketplace](https://getbb.app/marketplace/publish) reads this repository's newest stable `vX.Y.Z` tag.
+
+GitHub Actions type-checks, builds, tests, and runs the listing check on pull
+requests and pushes to `main`. After those checks pass on `main`, Actions pushes
+a release tag. To choose a specific release version, set a higher version in
+both `package.json` and `package-lock.json` in the pull request. Otherwise,
+Actions increments the latest release's patch version and records it in both
+files on the tagged release commit.
+
 <!-- smoke-test-marker -->
