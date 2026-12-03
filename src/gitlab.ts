@@ -127,7 +127,10 @@ export class GitLabProvider {
       if (method !== "GET") args.push("--method", method);
       if (target.host != null) args.push("--hostname", target.host);
       args.push(path);
-      if (options.body != null) args.push("--input", "-");
+      if (options.body != null) {
+        // glab --input sends a raw body with no Content-Type header; GitLab rejects it with HTTP 415.
+        args.push("--input", "-", "-H", "Content-Type: application/json");
+      }
     }
     const stdin =
       options.graphql != null

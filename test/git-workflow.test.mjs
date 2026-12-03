@@ -657,6 +657,11 @@ test("runGitAction GitLab commit_push_pr and idempotent opened_existing", async 
   assert.equal(created.pr.summary?.number, 7);
   assert.equal(created.toast.title, "Created MR !7");
 
+  const glabCreate = execCalls.find((c) => c.tool === "glab" && c.args.includes("POST"));
+  assert.ok(glabCreate, "expected glab POST call for MR creation");
+  const headerIdx = glabCreate.args.indexOf("-H");
+  assert.ok(headerIdx !== -1 && glabCreate.args[headerIdx + 1] === "Content-Type: application/json");
+
   // Running again finds the open MR instead of failing on duplicate creation
   const existing = await harness.behavior.callRpc("runGitAction", {
     threadId: "thr_gl",
