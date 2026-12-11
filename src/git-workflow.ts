@@ -10,6 +10,11 @@ import type {
   UiGitStackedAction,
 } from "../ui-contract.js";
 import { MrError } from "./errors.js";
+import {
+  buildCommitMessageDraftPrompt,
+  buildCrDescriptionDraftPrompt,
+  draftTextFromChat,
+} from "./chat-draft.js";
 import type { HostRunner } from "./exec.js";
 import type { CheckoutContext, MrService } from "./service.js";
 import type { CrSummary, ProviderKind } from "./types.js";
@@ -641,6 +646,7 @@ async function commitViaDirectGit(
   status: LocalCheckoutSnapshot,
   input: RunGitActionInput,
   emitProgress: (phase: "commit", label: string) => void,
+  draftedMessage: string | null = null,
 ): Promise<UiGitActionResult["commit"]> {
   const unmerged = await runner.run({
     tool: "git",
@@ -703,7 +709,7 @@ async function commitViaDirectGit(
   const message =
     custom !== null
       ? formatCommitMessage(custom.subject, custom.body)
-      : buildFallbackCommitMessage(checkout.threadTitle, status.workingTree.files);
+      : draftedMessage?.trim() || buildFallbackCommitMessage(checkout.threadTitle, status.workingTree.files);
 
   const commitRes = await runner.run({
     tool: "git",
@@ -772,8 +778,17 @@ async function runCommitStep(
       }
     }
   }
-
-  return await commitViaDirectGit(runner, checkout, status, input, emitProgress);
+  emitProgress("commit", "Drafting commit message from chat...");
+  const draftedMessage = await draftTextFromChat(
+    bb,
+    input.threadId,
+    buildCommitMessageDraftPrompt({
+      branch: status.branch ?? "(unborn)",
+      fileCount: status.workingTree.fileCount,
+      files: status.workingTree.files.map((file) => file.path),
+    }),
+  );
+  return await commitViaDirectGit(runner, checkout, status, input, emitProgress, draftedMessage);
 }
 
 async function pushCurrentBranch(
@@ -1114,10 +1129,26 @@ export async function runStackedGitAction(
       });
 
       const title = input.prTitle?.trim() || generated.title;
-      const body =
-        input.prBody !== undefined && input.prBody.trim().length > 0
-          ? input.prBody
-          : generated.body;
+      let body: string;
+      if (input.prBody !== undefined && input.prBody.trim().length > 0) {
+        body = input.prBody;
+      } else {
+        emitProgress("pr", `Drafting ${terms.short} description from chat...`);
+        body =
+          (await draftTextFromChat(
+            bb,
+            input.threadId,
+            buildCrDescriptionDraftPrompt({
+              provider: checkout.target.provider,
+              repository: checkout.target.repository,
+              baseBranch,
+              headBranch: currentBranch,
+              threadTitle: checkout.threadTitle,
+              commits,
+              diffStat,
+            }),
+          )) ?? generated.body;
+      }
 
       emitProgress("pr", `Creating ${terms.singular}...`);
       const targetFlags =

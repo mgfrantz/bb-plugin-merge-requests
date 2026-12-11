@@ -568,7 +568,7 @@ test("runGitAction commit_push_pr with featureBranch creates branch, commits, pu
   const progressSignals = harness.realtimeSignals.filter((s) => s.channel === "merge-requests-git-progress");
   assert.deepEqual(
     progressSignals.map((s) => s.payload.phase),
-    ["branch", "commit", "push", "pr", "pr"],
+    ["branch", "commit", "push", "pr", "pr", "pr"],
   );
 
   await harness.lifecycle.dispose();
