@@ -392,9 +392,15 @@ export function summarizeGitActionResult(
   const shortLabel = provider === "gitlab" ? "MR" : "PR";
   const prefix = provider === "gitlab" ? "!" : "#";
 
-  if (result.pr.status === "created" || result.pr.status === "opened_existing") {
+  if (
+    result.pr.status === "created" ||
+    result.pr.status === "opened_existing" ||
+    result.pr.status === "updated"
+  ) {
     const num = result.pr.summary?.number != null ? ` ${prefix}${result.pr.summary.number}` : "";
-    const title = `${result.pr.status === "created" ? "Created" : "Opened"} ${shortLabel}${num}`;
+    const verb =
+      result.pr.status === "created" ? "Created" : result.pr.status === "updated" ? "Updated" : "Opened";
+    const title = `${verb} ${shortLabel}${num}`;
     const description = truncateToastText(result.pr.summary?.title);
     return description !== undefined ? { title, description } : { title };
   }
@@ -931,6 +937,7 @@ export async function runStackedGitAction(
 
   const wantsCommit = isCommitAction(input.action);
   const wantsPr = input.action === "create_pr" || input.action === "commit_push_pr";
+  const wantsUpdate = input.action === "update_pr";
   const wantsPush =
     input.action === "push" ||
     input.action === "commit_push" ||
@@ -946,9 +953,9 @@ export async function runStackedGitAction(
       "failed",
     );
   }
-  if (input.featureBranch !== true && (wantsPush || wantsPr) && initial.branch == null) {
+  if (input.featureBranch !== true && (wantsPush || wantsPr || wantsUpdate) && initial.branch == null) {
     throw new MrError(
-      `Detached HEAD: check out a branch before pushing or creating ${terms.withArticle}.`,
+      `Detached HEAD: check out a branch before pushing, updating, or creating ${terms.withArticle}.`,
       "failed",
     );
   }
@@ -1167,6 +1174,40 @@ export async function runStackedGitAction(
       });
       prStep = { status: "created", summary };
     }
+  } else if (wantsUpdate) {
+    if (currentBranch == null) {
+      throw new MrError(
+        `Detached HEAD: check out a branch before updating ${terms.withArticle}.`,
+        "failed",
+      );
+    }
+    emitProgress("pr", `Checking existing ${terms.short}...`);
+    const existing = await service.findOpenByHead(checkout.target, currentBranch);
+    if (existing === null) {
+      throw new MrError(
+        `No open ${terms.singular} found for branch "${currentBranch}".`,
+        "not-found",
+      );
+    }
+    if (input.prTitle === undefined && input.prBody === undefined) {
+      throw new MrError(
+        `Enter a new ${terms.singular} title or description to update.`,
+        "failed",
+      );
+    }
+    emitProgress("pr", `Updating ${terms.singular}...`);
+    const targetFlags =
+      checkout.target.provider === "github"
+        ? { github: checkout.target.repository }
+        : { gitlab: checkout.target.repository };
+    const summary = await service.update({
+      ...targetFlags,
+      ...(checkout.target.host != null ? { host: checkout.target.host } : {}),
+      number: existing.number,
+      ...(input.prTitle !== undefined ? { title: input.prTitle } : {}),
+      ...(input.prBody !== undefined ? { body: input.prBody } : {}),
+    });
+    prStep = { status: "updated", summary };
   }
 
   if (checkout.environmentId != null) {

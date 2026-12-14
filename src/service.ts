@@ -76,6 +76,11 @@ export interface CreateInput {
   readonly fill: boolean;
 }
 
+export interface UpdateInput {
+  readonly title?: string | undefined;
+  readonly body?: string | undefined;
+}
+
 export interface MergeInput {
   readonly method: CrMergeMethod;
   readonly auto: boolean;
@@ -635,6 +640,27 @@ export class MrService {
       return await (await this.github(target)).setLabels(target, input.number, input);
     }
     return await (await this.gitlab(target)).setLabels(target, input.number, input);
+  }
+
+  async update(input: TargetInput & { number: number } & UpdateInput): Promise<CrSummary> {
+    const target = await this.target(input, true);
+    const title = input.title === undefined ? undefined : input.title.trim();
+    if (title !== undefined && title.length === 0) {
+      throw new MrError("A change request title cannot be empty.", "failed");
+    }
+    if (title === undefined && input.body === undefined) {
+      throw new MrError("Provide a new title or description to update.", "failed");
+    }
+    if (target.provider === "github") {
+      return await (await this.github(target)).update(target, input.number, {
+        title,
+        body: input.body,
+      });
+    }
+    return await (await this.gitlab(target)).update(target, input.number, {
+      title,
+      body: input.body,
+    });
   }
 
   async repoLabels(input: TargetInput): Promise<CrLabel[]> {

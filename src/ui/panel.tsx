@@ -395,6 +395,33 @@ export function Panel({
     });
   }, [rows, filterText]);
 
+  const effectiveCheckoutStatus = useMemo(() => {
+    if (checkoutStatus == null) return null;
+    if (
+      checkoutStatus.openCr != null ||
+      checkoutStatus.branch == null ||
+      checkoutStatus.isDefaultBranch ||
+      rows == null
+    ) {
+      return checkoutStatus;
+    }
+    const open = rows.find(
+      (row) => row.state === "open" && row.headBranch === checkoutStatus.branch,
+    );
+    if (open == null) return checkoutStatus;
+    return {
+      ...checkoutStatus,
+      openCr: {
+        number: open.number,
+        title: open.title,
+        url: open.url,
+        isDraft: open.isDraft,
+        baseBranch: open.baseBranch,
+        headBranch: open.headBranch,
+      },
+    };
+  }, [checkoutStatus, rows]);
+
   const activeToolAuth = useMemo(() => {
     if (auths == null) return null;
     const tool = selection.provider === "gitlab" ? "glab" : "gh";
@@ -684,12 +711,12 @@ export function Panel({
           {threadId != null &&
             isCurrentCheckout &&
             (state === "open" || state === "all") &&
-            checkoutStatus != null &&
-            shouldShowCreateBar(checkoutStatus, rows) && (
+            effectiveCheckoutStatus != null &&
+            shouldShowCreateBar(effectiveCheckoutStatus, rows) && (
               <GitActionsBar
                 threadId={threadId}
                 selection={selection}
-                status={checkoutStatus}
+                status={effectiveCheckoutStatus}
                 busy={busy}
                 onActionStarted={() => setError(null)}
                 onActionComplete={handleGitActionComplete}
