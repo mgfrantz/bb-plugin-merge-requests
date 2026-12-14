@@ -99,7 +99,14 @@ const listInput = targetSchema.extend({
   limit: z.number().int().min(1).max(100),
 });
 
-const gitStackedActionSchema = z.enum(["commit", "push", "create_pr", "commit_push", "commit_push_pr"]);
+const gitStackedActionSchema = z.enum([
+  "commit",
+  "push",
+  "create_pr",
+  "commit_push",
+  "commit_push_pr",
+  "update_pr",
+]);
 
 const checkoutFileChangeSchema = z.object({
   path: z.string(),
@@ -161,7 +168,7 @@ const gitActionResultSchema = z.object({
     setUpstream: z.boolean().optional(),
   }),
   pr: z.object({
-    status: z.enum(["created", "opened_existing", "skipped_not_requested"]),
+    status: z.enum(["created", "opened_existing", "updated", "skipped_not_requested"]),
     summary: summarySchema.optional(),
   }),
   toast: z.object({

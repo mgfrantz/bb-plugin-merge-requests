@@ -81,6 +81,7 @@ function initialProgressLabel(
     return "Committing…";
   }
   if (action === "push") return "Pushing…";
+  if (action === "update_pr") return `Updating ${terms.short}…`;
   return `Preparing ${terms.short}…`;
 }
 
@@ -153,6 +154,15 @@ export function GitActionsBar(props: {
   const [prBase, setPrBase] = useState(status.defaultBranch);
   const [draft, setDraft] = useState(false);
 
+  // Update-open-PR/MR dialog state
+  const [updateOpen, setUpdateOpen] = useState(false);
+  const [updateNumber, setUpdateNumber] = useState<number | null>(null);
+  const [updateTitle, setUpdateTitle] = useState("");
+  const [updateBody, setUpdateBody] = useState("");
+  const [loadingUpdate, setLoadingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const updateDetailRequestId = useRef(0);
+
   const isRunning = running !== null || busy;
 
   useEffect(() => {
@@ -220,6 +230,7 @@ export function GitActionsBar(props: {
       const trimmedTitle = request.prTitle?.trim() ?? "";
       const trimmedBase = request.prBase?.trim() ?? "";
       const hasBody = request.prBody !== undefined && request.prBody.trim().length > 0;
+      const shouldSendBody = request.action === "update_pr" || hasBody;
 
       const result = await rpc.call("runGitAction", {
         ...targetOf(selection),
@@ -233,7 +244,7 @@ export function GitActionsBar(props: {
           ? { filePaths: [...request.filePaths] }
           : {}),
         ...(trimmedTitle.length > 0 ? { prTitle: trimmedTitle } : {}),
-        ...(hasBody ? { prBody: request.prBody } : {}),
+        ...(shouldSendBody && request.prBody !== undefined ? { prBody: request.prBody } : {}),
         ...(trimmedBase.length > 0 ? { prBase: trimmedBase } : {}),
         ...(request.draft ? { draft: true } : {}),
       });
@@ -266,6 +277,64 @@ export function GitActionsBar(props: {
     setPrBase(status.defaultBranch);
     setDraft(false);
     setCustomizeOpen(true);
+  };
+
+  const loadUpdateDetail = async (number: number, fallbackTitle: string) => {
+    const reqId = ++updateDetailRequestId.current;
+    setLoadingUpdate(true);
+    setUpdateError(null);
+    setUpdateTitle(fallbackTitle);
+    setUpdateBody("");
+    try {
+      const result = await rpc.call("view", {
+        ...targetOf(selection),
+        ...(threadId.length > 0 ? { threadId } : {}),
+        number,
+        withDiff: false,
+        comments: 0,
+      });
+      if (reqId !== updateDetailRequestId.current) return;
+      if (result.detail == null) {
+        throw new Error(`Could not load ${terms.singular} ${terms.prefix}${number}.`);
+      }
+      setUpdateTitle(result.detail.title);
+      setUpdateBody(result.detail.body);
+    } catch (cause) {
+      if (reqId !== updateDetailRequestId.current) return;
+      setUpdateError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (reqId === updateDetailRequestId.current) {
+        setLoadingUpdate(false);
+      }
+    }
+  };
+
+  const openUpdateDialog = () => {
+    const openCr = status.openCr;
+    if (openCr == null) return;
+    setUpdateNumber(openCr.number);
+    setUpdateOpen(true);
+    void loadUpdateDetail(openCr.number, openCr.title);
+  };
+
+  const closeUpdateDialog = () => {
+    updateDetailRequestId.current += 1;
+    setUpdateOpen(false);
+    setUpdateNumber(null);
+    setLoadingUpdate(false);
+    setUpdateError(null);
+  };
+
+  const submitUpdateDialog = () => {
+    const number = updateNumber;
+    const title = updateTitle.trim();
+    if (number == null || title.length === 0) return;
+    closeUpdateDialog();
+    void executeAction({
+      action: "update_pr",
+      prTitle: title,
+      prBody: updateBody,
+    });
   };
 
   const allFiles = status.workingTree.files;
@@ -388,7 +457,10 @@ export function GitActionsBar(props: {
               disabled={quickAction.disabled}
               title={quickAction.hint ?? quickAction.label}
               onClick={() => {
-                if (!quickAction.disabled) {
+                if (quickAction.disabled) return;
+                if (quickAction.action === "update_pr") {
+                  openUpdateDialog();
+                } else {
                   void executeAction({ action: quickAction.action });
                 }
               }}
@@ -421,7 +493,10 @@ export function GitActionsBar(props: {
                       disabled={item.disabled}
                       title={item.disabledReason ?? item.label}
                       onSelect={() => {
-                        if (!item.disabled) {
+                        if (item.disabled) return;
+                        if (item.action === "update_pr") {
+                          openUpdateDialog();
+                        } else {
                           void executeAction({ action: item.action });
                         }
                       }}
@@ -537,10 +612,14 @@ export function GitActionsBar(props: {
           <Dialog.Content className="fixed top-1/2 left-1/2 z-50 flex max-h-[85vh] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 flex-col gap-3 overflow-y-auto rounded-xl border border-border bg-card p-4 text-sm text-foreground shadow-xl">
             <div className="flex flex-col gap-1">
               <Dialog.Title className="text-sm font-semibold text-foreground">
-                Commit &amp; create {terms.short}
+                {status.openCr != null
+                  ? `Commit & update ${terms.short}`
+                  : `Commit & create ${terms.short}`}
               </Dialog.Title>
               <Dialog.Description className="text-xs text-muted-foreground">
-                Choose files, write an optional commit message, or customize the {terms.singular}.
+                {status.openCr != null
+                  ? `Choose files, write an optional commit message, or update the open ${terms.singular}.`
+                  : `Choose files, write an optional commit message, or customize the ${terms.singular}.`}
               </Dialog.Description>
             </div>
 
@@ -693,59 +772,71 @@ export function GitActionsBar(props: {
             )}
 
             <div className="flex flex-col gap-2 border-t border-border pt-2">
-              <button
-                type="button"
-                className="flex items-center gap-1 self-start text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
-                aria-expanded={showPrOptions}
-                onClick={() => setShowPrOptions((prev) => !prev)}
-              >
-                <Icon
-                  name="ChevronDown"
-                  fallback="ChevronRight"
-                  className={`size-3.5 transition-transform ${showPrOptions ? "" : "-rotate-90"}`}
-                  aria-hidden
-                />
-                <span>{terms.short} options</span>
-              </button>
-
-              {showPrOptions && (
-                <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/20 p-2.5">
-                  <input
-                    aria-label={`${terms.short} title (optional)`}
-                    placeholder="Title (leave empty to generate from commits)"
-                    className={INPUT_BASE}
-                    value={prTitle}
-                    onChange={(event) => setPrTitle(event.target.value)}
-                  />
-                  <textarea
-                    aria-label={`${terms.short} description (optional)`}
-                    rows={3}
-                    placeholder="Description (leave empty to generate from commits)"
-                    className={`${INPUT_BASE} resize-y`}
-                    value={prBody}
-                    onChange={(event) => setPrBody(event.target.value)}
-                  />
-                  <div className="flex flex-wrap items-center gap-3">
-                    <label className="flex min-w-36 flex-1 items-center gap-2 text-xs text-muted-foreground">
-                      <span className="shrink-0">Base</span>
-                      <input
-                        aria-label="Base branch"
-                        className={`${INPUT_BASE} w-full`}
-                        value={prBase}
-                        onChange={(event) => setPrBase(event.target.value)}
-                      />
-                    </label>
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-foreground">
-                      <input
-                        type="checkbox"
-                        className="accent-primary"
-                        checked={draft}
-                        onChange={(event) => setDraft(event.target.checked)}
-                      />
-                      <span>Create as draft</span>
-                    </label>
-                  </div>
+              {status.openCr != null ? (
+                <div className="flex flex-col gap-1 rounded-lg border border-border bg-muted/20 p-2.5 text-xs">
+                  <span className="text-muted-foreground">Open {terms.singular}</span>
+                  <span className="font-medium text-foreground">
+                    {terms.prefix}
+                    {status.openCr.number}: {status.openCr.title}
+                  </span>
                 </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="flex items-center gap-1 self-start text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                    aria-expanded={showPrOptions}
+                    onClick={() => setShowPrOptions((prev) => !prev)}
+                  >
+                    <Icon
+                      name="ChevronDown"
+                      fallback="ChevronRight"
+                      className={`size-3.5 transition-transform ${showPrOptions ? "" : "-rotate-90"}`}
+                      aria-hidden
+                    />
+                    <span>{terms.short} options</span>
+                  </button>
+
+                  {showPrOptions && (
+                    <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/20 p-2.5">
+                      <input
+                        aria-label={`${terms.short} title (optional)`}
+                        placeholder="Title (leave empty to generate from commits)"
+                        className={INPUT_BASE}
+                        value={prTitle}
+                        onChange={(event) => setPrTitle(event.target.value)}
+                      />
+                      <textarea
+                        aria-label={`${terms.short} description (optional)`}
+                        rows={3}
+                        placeholder="Description (leave empty to generate from commits)"
+                        className={`${INPUT_BASE} resize-y`}
+                        value={prBody}
+                        onChange={(event) => setPrBody(event.target.value)}
+                      />
+                      <div className="flex flex-wrap items-center gap-3">
+                        <label className="flex min-w-36 flex-1 items-center gap-2 text-xs text-muted-foreground">
+                          <span className="shrink-0">Base</span>
+                          <input
+                            aria-label="Base branch"
+                            className={`${INPUT_BASE} w-full`}
+                            value={prBase}
+                            onChange={(event) => setPrBase(event.target.value)}
+                          />
+                        </label>
+                        <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-foreground">
+                          <input
+                            type="checkbox"
+                            className="accent-primary"
+                            checked={draft}
+                            onChange={(event) => setDraft(event.target.checked)}
+                          />
+                          <span>Create as draft</span>
+                        </label>
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </div>
 
@@ -781,14 +872,33 @@ export function GitActionsBar(props: {
                   >
                     Commit &amp; push
                   </button>
+                  {status.openCr != null && (
+                    <button
+                      type="button"
+                      className={BTN_SECONDARY}
+                      disabled={isRunning}
+                      onClick={() => {
+                        setCustomizeOpen(false);
+                        openUpdateDialog();
+                      }}
+                    >
+                      Update {terms.short}…
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className={BTN_PRIMARY}
+                    className={status.openCr != null ? BTN_SECONDARY : BTN_PRIMARY}
                     disabled={
                       isRunning ||
+                      status.openCr != null ||
                       noneSelected ||
                       !status.hasPrimaryRemote ||
                       (!createFeatureBranch && (status.branch == null || status.behindCount > 0))
+                    }
+                    title={
+                      status.openCr != null
+                        ? `An open ${terms.singular} already exists for this branch.`
+                        : undefined
                     }
                     onClick={() => void runFromCustomize("commit_push_pr")}
                   >
@@ -813,21 +923,134 @@ export function GitActionsBar(props: {
                   </button>
                   <button
                     type="button"
-                    className={BTN_PRIMARY}
+                    className={status.openCr != null ? BTN_SECONDARY : BTN_PRIMARY}
                     disabled={
                       isRunning ||
+                      status.openCr != null ||
                       status.branch == null ||
                       !status.hasPrimaryRemote ||
                       status.behindCount > 0 ||
                       status.isDefaultBranch ||
                       (status.aheadOfDefaultCount <= 0 && status.aheadCount <= 0)
                     }
+                    title={
+                      status.openCr != null
+                        ? `An open ${terms.singular} already exists for this branch.`
+                        : undefined
+                    }
                     onClick={() => void runFromCustomize("create_pr")}
                   >
                     {needsPushForCleanPr ? `Push & create ${terms.short}` : `Create ${terms.short}`}
                   </button>
+                  {status.openCr != null && (
+                    <button
+                      type="button"
+                      className={BTN_PRIMARY}
+                      disabled={isRunning}
+                      onClick={() => {
+                        setCustomizeOpen(false);
+                        openUpdateDialog();
+                      }}
+                    >
+                      Update {terms.short}…
+                    </button>
+                  )}
                 </>
               )}
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* Update open PR/MR dialog */}
+      <Dialog.Root
+        open={updateOpen}
+        onOpenChange={(open) => {
+          if (!open) closeUpdateDialog();
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-50 bg-black/50" />
+          <Dialog.Content className="fixed top-1/2 left-1/2 z-50 flex max-h-[85vh] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 flex-col gap-3 overflow-y-auto rounded-xl border border-border bg-card p-4 text-sm text-foreground shadow-xl">
+            <div className="flex flex-col gap-1">
+              <Dialog.Title className="text-sm font-semibold text-foreground">
+                Update {terms.short}
+                {updateNumber != null ? ` ${terms.prefix}${updateNumber}` : ""}
+              </Dialog.Title>
+              <Dialog.Description className="text-xs text-muted-foreground">
+                Update the {terms.singular} title and description. Pushed commits appear automatically.
+              </Dialog.Description>
+            </div>
+
+            {updateError != null && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+              >
+                <Icon name="AlertCircle" className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+                <span className="min-w-0 flex-1 break-words">{updateError}</span>
+              </div>
+            )}
+
+            {loadingUpdate ? (
+              <div className="rounded-lg border border-border bg-muted/30 px-3 py-4 text-xs text-muted-foreground">
+                Loading current {terms.singular} details…
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2">
+                <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+                  <span>Title</span>
+                  <input
+                    aria-label={`${terms.short} title`}
+                    className={INPUT_BASE}
+                    value={updateTitle}
+                    onChange={(event) => setUpdateTitle(event.target.value)}
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+                  <span>Description</span>
+                  <textarea
+                    aria-label={`${terms.short} description`}
+                    rows={6}
+                    className={`${INPUT_BASE} resize-y`}
+                    value={updateBody}
+                    onChange={(event) => setUpdateBody(event.target.value)}
+                  />
+                </label>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1">
+              <button
+                type="button"
+                className={`${BTN_SECONDARY} mr-auto`}
+                onClick={closeUpdateDialog}
+              >
+                Cancel
+              </button>
+              {updateError != null && updateNumber != null && (
+                <button
+                  type="button"
+                  className={BTN_SECONDARY}
+                  onClick={() => void loadUpdateDetail(updateNumber, updateTitle)}
+                >
+                  Retry
+                </button>
+              )}
+              <button
+                type="button"
+                className={BTN_PRIMARY}
+                disabled={
+                  isRunning ||
+                  loadingUpdate ||
+                  updateError != null ||
+                  updateNumber == null ||
+                  updateTitle.trim().length === 0
+                }
+                onClick={submitUpdateDialog}
+              >
+                Update {terms.short}
+              </button>
             </div>
           </Dialog.Content>
         </Dialog.Portal>

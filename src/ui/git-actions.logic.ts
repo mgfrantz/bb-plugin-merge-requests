@@ -1,5 +1,6 @@
 // Pure UI state & copy helpers for the T3-style git action split button,
 // dropdown menu, default-branch confirmation, and progress indicator.
+// (Local smoke-test modification.)
 import type { UiCheckoutStatus, UiGitStackedAction, UiSummary } from "../../ui-contract.js";
 import type { ProviderKind } from "./shared.js";
 
@@ -14,7 +15,7 @@ export interface GitQuickAction {
 }
 
 export interface GitActionMenuItem {
-  readonly id: "commit" | "commit_push" | "push" | "pr";
+  readonly id: "commit" | "commit_push" | "push" | "pr" | "update";
   readonly action: UiGitStackedAction;
   readonly label: string;
   readonly icon: "commit" | "push" | "pr";
@@ -41,24 +42,26 @@ export function crTerms(provider: ProviderKind): {
 }
 
 /**
- * Show the create PR/MR action bar when the current checkout is a git repo
- * with uncommitted changes or commits ahead of default/upstream, and no open
- * PR/MR already exists for the checked-out branch.
+ * Show the git action bar when the current checkout is a git repo with
+ * uncommitted changes or commits ahead of default/upstream, or when an open
+ * PR/MR exists for the checked-out branch (so it can be updated even if the
+ * branch is clean and up to date).
  */
 export function shouldShowCreateBar(
   status: UiCheckoutStatus | null,
   openRows: readonly UiSummary[] | null,
 ): boolean {
-  if (status == null || !status.isRepo || status.openCr != null) {
+  if (status == null || !status.isRepo) {
     return false;
   }
+  if (status.openCr != null) return true;
   if (
     status.branch != null &&
     !status.isDefaultBranch &&
     openRows != null &&
     openRows.some((row) => row.state === "open" && row.headBranch === status.branch)
   ) {
-    return false;
+    return true;
   }
   return (
     status.hasWorkingTreeChanges || status.aheadCount > 0 || status.aheadOfDefaultCount > 0
@@ -94,6 +97,14 @@ export function resolveQuickAction(status: UiCheckoutStatus, isBusy: boolean): G
         disabled: false,
         action: "commit",
         icon: "commit",
+      };
+    }
+    if (status.openCr != null) {
+      return {
+        label: "Commit & push",
+        disabled: false,
+        action: "commit_push",
+        icon: "push",
       };
     }
     return {
@@ -145,6 +156,14 @@ export function resolveQuickAction(status: UiCheckoutStatus, isBusy: boolean): G
         icon: "push",
       };
     }
+    if (status.openCr != null) {
+      return {
+        label: "Push",
+        disabled: false,
+        action: "push",
+        icon: "push",
+      };
+    }
     return {
       label: `Push & create ${terms.short}`,
       disabled: false,
@@ -163,11 +182,30 @@ export function resolveQuickAction(status: UiCheckoutStatus, isBusy: boolean): G
         hint: `Add an "origin" remote before creating ${terms.withArticle}.`,
       };
     }
+    if (status.openCr != null) {
+      return {
+        label: `Update ${terms.short}`,
+        disabled: false,
+        action: "update_pr",
+        icon: "pr",
+        hint: `Update the ${terms.singular} title or description.`,
+      };
+    }
     return {
       label: `Create ${terms.short}`,
       disabled: false,
       action: "create_pr",
       icon: "pr",
+    };
+  }
+
+  if (status.openCr != null) {
+    return {
+      label: `Update ${terms.short}`,
+      disabled: false,
+      action: "update_pr",
+      icon: "pr",
+      hint: `Update the ${terms.singular} title or description.`,
     };
   }
 
@@ -188,6 +226,10 @@ export function buildActionMenuItems(
   const hasBranch = status.branch != null;
   const isBehind = status.behindCount > 0;
   const hasRemote = status.hasPrimaryRemote;
+  const hasOpenCr = status.openCr != null;
+  const openCrReason = hasOpenCr
+    ? `An open ${terms.singular} already exists for this branch. Update it instead.`
+    : null;
 
   const pushBlockedReason = isBusy
     ? "Git action in progress."
@@ -199,7 +241,21 @@ export function buildActionMenuItems(
           ? "Branch is behind upstream. Pull or rebase first."
           : null;
 
+  const updateMenuItem = hasOpenCr
+    ? [
+        {
+          id: "update" as const,
+          action: "update_pr" as const,
+          label: `Update ${terms.short} title & description…`,
+          icon: "pr" as const,
+          disabled: isBusy,
+          disabledReason: isBusy ? "Git action in progress." : null,
+        },
+      ]
+    : [];
+
   if (status.hasWorkingTreeChanges) {
+    const createBlockedReason = pushBlockedReason ?? openCrReason;
     return [
       {
         id: "commit",
@@ -222,9 +278,10 @@ export function buildActionMenuItems(
         action: "commit_push_pr",
         label: `Commit, push & create ${terms.short}`,
         icon: "pr",
-        disabled: pushBlockedReason !== null,
-        disabledReason: pushBlockedReason,
+        disabled: createBlockedReason !== null,
+        disabledReason: createBlockedReason,
       },
+      ...updateMenuItem,
     ];
   }
 
@@ -243,9 +300,11 @@ export function buildActionMenuItems(
           ? `Branch is behind upstream. Pull or rebase before creating ${terms.withArticle}.`
           : status.isDefaultBranch
             ? `Switch to a feature branch before creating ${terms.withArticle}.`
-            : status.aheadOfDefaultCount <= 0 && status.aheadCount <= 0
-              ? `No local commits to include in ${terms.withArticle}.`
-              : null;
+            : hasOpenCr
+              ? openCrReason
+              : status.aheadOfDefaultCount <= 0 && status.aheadCount <= 0
+                ? `No local commits to include in ${terms.withArticle}.`
+                : null;
 
   return [
     {
@@ -274,6 +333,7 @@ export function buildActionMenuItems(
       disabled: prCleanBlockedReason !== null,
       disabledReason: prCleanBlockedReason,
     },
+    ...updateMenuItem,
   ];
 }
 

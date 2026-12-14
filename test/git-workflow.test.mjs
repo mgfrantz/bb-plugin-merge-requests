@@ -778,3 +778,167 @@ test("runGitAction refuses default-branch PR, refuses partial commit during MERG
 
   await harness.lifecycle.dispose();
 });
+
+test("runGitAction update_pr updates the open PR/MR title and description on GitHub and GitLab", async () => {
+  // GitHub
+  const ghCalls = [];
+  const ghEnv = createFakePluginHost({
+    pluginId: "merge-requests",
+    sdk: {
+      system: { config: async () => ({ primaryHostId: "host_1" }) },
+      threads: {
+        get: async ({ threadId }) =>
+          makeThreadResponse({ id: threadId, projectId: "proj_gh", environmentId: "env_gh" }),
+      },
+      environments: {
+        get: async () => ({ id: "env_gh", hostId: "host_1", path: "/repos/widget" }),
+      },
+      plugins: { callRpc: async () => ({ ok: true }) },
+    },
+    experimental_callHostRpc: async ({ input }) => {
+      ghCalls.push(input);
+      if (input.tool === "git" && input.args[0] === "remote" && input.args[1] === "get-url") {
+        return { exitCode: 0, stdout: "https://github.com/acme/widget.git\n", stderr: "" };
+      }
+      if (input.tool === "git" && input.args.includes("--porcelain=v2")) {
+        return {
+          exitCode: 0,
+          stdout: [
+            "# branch.oid abc",
+            "# branch.head feat/cool",
+            "# branch.upstream origin/feat/cool",
+            "# branch.ab +0 -0",
+            "",
+          ].join("\0"),
+          stderr: "",
+        };
+      }
+      if (input.tool === "git" && input.args[0] === "remote") return { exitCode: 0, stdout: "origin\n", stderr: "" };
+      if (input.tool === "git" && input.args[0] === "symbolic-ref") {
+        return { exitCode: 0, stdout: "refs/remotes/origin/main\n", stderr: "" };
+      }
+      if (input.tool === "git" && input.args[0] === "rev-list") return { exitCode: 0, stdout: "1\n", stderr: "" };
+      if (input.tool === "git" && input.args[0] === "rev-parse") return { exitCode: 1, stdout: "", stderr: "" };
+      if (input.tool === "gh" && input.args.includes("list")) {
+        return { exitCode: 0, stdout: JSON.stringify([samplePrJson({ headBranch: "feat/cool" })]), stderr: "" };
+      }
+      if (input.tool === "gh" && input.args.includes("edit")) {
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (input.tool === "gh" && input.args.includes("view")) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(
+            samplePrJson({
+              title: "Updated PR title",
+              headBranch: "feat/cool",
+            }),
+          ),
+          stderr: "",
+        };
+      }
+      throw new Error(`Unexpected exec: ${JSON.stringify(input)}`);
+    },
+  });
+
+  await plugin(ghEnv.bb);
+  const ghRes = await ghEnv.harness.behavior.callRpc("runGitAction", {
+    threadId: "thr_gh",
+    github: "acme/widget",
+    action: "update_pr",
+    prTitle: " Updated PR title ",
+    prBody: "New description",
+  });
+  assert.equal(ghRes.action, "update_pr");
+  assert.equal(ghRes.pr.status, "updated");
+  assert.equal(ghRes.pr.summary?.number, 42);
+  assert.deepEqual(ghRes.toast, { title: "Updated PR #42", description: "Updated PR title" });
+  const ghEdit = ghCalls.find((c) => c.tool === "gh" && c.args.includes("edit"));
+  assert.ok(ghEdit);
+  const ghEditPrIndex = ghEdit.args.indexOf("pr");
+  assert.deepEqual(ghEdit.args.slice(ghEditPrIndex), ["pr", "edit", "42", "--title", "Updated PR title", "--body-file", "-"]);
+  assert.equal(ghEdit.stdin, "New description");
+  await ghEnv.harness.lifecycle.dispose();
+
+  // GitLab
+  const glCalls = [];
+  const glEnv = createFakePluginHost({
+    pluginId: "merge-requests",
+    sdk: {
+      system: { config: async () => ({ primaryHostId: "host_1" }) },
+      threads: {
+        get: async ({ threadId }) =>
+          makeThreadResponse({ id: threadId, projectId: "proj_gl", environmentId: "env_gl" }),
+      },
+      environments: {
+        get: async () => ({ id: "env_gl", hostId: "host_1", path: "/repos/proj" }),
+      },
+      plugins: { callRpc: async () => ({ ok: true }) },
+    },
+    experimental_callHostRpc: async ({ input }) => {
+      glCalls.push(input);
+      if (input.tool === "git" && input.args[0] === "remote" && input.args[1] === "get-url") {
+        return { exitCode: 0, stdout: "git@gitlab.com:group/proj.git\n", stderr: "" };
+      }
+      if (input.tool === "git" && input.args.includes("--porcelain=v2")) {
+        return {
+          exitCode: 0,
+          stdout: [
+            "# branch.oid abc",
+            "# branch.head fix/pipeline",
+            "# branch.upstream origin/fix/pipeline",
+            "# branch.ab +0 -0",
+            "",
+          ].join("\0"),
+          stderr: "",
+        };
+      }
+      if (input.tool === "git" && input.args[0] === "remote") return { exitCode: 0, stdout: "origin\n", stderr: "" };
+      if (input.tool === "git" && input.args[0] === "symbolic-ref") {
+        return { exitCode: 0, stdout: "refs/remotes/origin/main\n", stderr: "" };
+      }
+      if (input.tool === "git" && input.args[0] === "rev-list") return { exitCode: 0, stdout: "1\n", stderr: "" };
+      if (input.tool === "git" && input.args[0] === "rev-parse") return { exitCode: 1, stdout: "", stderr: "" };
+      if (input.tool === "glab" && input.args[0] === "api") {
+        if (input.args.includes("PUT")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify(sampleMrJson({ title: "Updated MR title" })),
+            stderr: "",
+          };
+        }
+        const endpoint = input.args.find((arg) => typeof arg === "string" && arg.startsWith("projects/")) ?? "";
+        if (endpoint.includes("/merge_requests/7")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify(sampleMrJson({ title: "Updated MR title" })),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: JSON.stringify([sampleMrJson()]), stderr: "" };
+      }
+      throw new Error(`Unexpected exec: ${JSON.stringify(input)}`);
+    },
+  });
+
+  await plugin(glEnv.bb);
+  const glRes = await glEnv.harness.behavior.callRpc("runGitAction", {
+    threadId: "thr_gl",
+    gitlab: "group/proj",
+    action: "update_pr",
+    prTitle: "Updated MR title",
+    prBody: "New MR description",
+  });
+  assert.equal(glRes.pr.status, "updated");
+  assert.equal(glRes.pr.summary?.number, 7);
+  assert.deepEqual(glRes.toast, { title: "Updated MR !7", description: "Updated MR title" });
+  const glUpdate = glCalls.find((c) => c.tool === "glab" && c.args.includes("PUT"));
+  assert.ok(glUpdate, "expected glab PUT call for MR update");
+  assert.deepEqual(JSON.parse(glUpdate.stdin), {
+    title: "Updated MR title",
+    description: "New MR description",
+  });
+  const headerIdx = glUpdate.args.indexOf("-H");
+  assert.ok(headerIdx !== -1 && glUpdate.args[headerIdx + 1] === "Content-Type: application/json");
+  await glEnv.harness.lifecycle.dispose();
+});

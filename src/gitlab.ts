@@ -508,6 +508,18 @@ export class GitLabProvider {
     return this.toSummary(target, await this.mrRaw(target, iid));
   }
 
+  async update(
+    target: RepoTarget,
+    iid: number,
+    input: { title?: string | undefined; body?: string | undefined },
+  ): Promise<CrSummary> {
+    const body: Raw = {};
+    if (input.title !== undefined) body.title = input.title;
+    if (input.body !== undefined) body.description = input.body;
+    await this.api(target, "PUT", `${MR_PATH(target.repository)}/${iid}`, { body });
+    return this.toSummary(target, await this.mrRaw(target, iid));
+  }
+
   async setLabels(
     target: RepoTarget,
     iid: number,

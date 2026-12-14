@@ -39,7 +39,7 @@ function makeStatus(overrides = {}) {
   };
 }
 
-test("shouldShowCreateBar hides when clean/unchanged or open PR exists, shows when changes or unmerged commits exist", () => {
+test("shouldShowCreateBar stays visible for open PRs so commits, pushes, and updates remain available", () => {
   assert.equal(shouldShowCreateBar(null, null), false);
   assert.equal(shouldShowCreateBar(makeStatus({ isRepo: false, hasWorkingTreeChanges: true }), null), false);
   assert.equal(shouldShowCreateBar(makeStatus(), null), false);
@@ -48,23 +48,32 @@ test("shouldShowCreateBar hides when clean/unchanged or open PR exists, shows wh
   assert.equal(shouldShowCreateBar(makeStatus({ hasWorkingTreeChanges: true }), []), true);
   // Ahead of default -> show
   assert.equal(shouldShowCreateBar(makeStatus({ aheadOfDefaultCount: 2 }), []), true);
-  // Open CR reported by checkoutStatus -> hide
+
+  const openCr = {
+    number: 12,
+    title: "Demo",
+    url: "https://x",
+    isDraft: false,
+    baseBranch: "main",
+    headBranch: "feat/demo",
+  };
+  // Open CR with uncommitted changes -> keep bar for commit & push
   assert.equal(
-    shouldShowCreateBar(
-      makeStatus({
-        hasWorkingTreeChanges: true,
-        openCr: { number: 12, title: "Demo", url: "https://x", isDraft: false, baseBranch: "main", headBranch: "feat/demo" },
-      }),
-      null,
-    ),
-    false,
+    shouldShowCreateBar(makeStatus({ hasWorkingTreeChanges: true, openCr }), null),
+    true,
   );
-  // Open PR in openRows matching current branch -> hide
+  // Open CR on a clean, up-to-date branch -> keep bar for updating the description
+  assert.equal(shouldShowCreateBar(makeStatus({ openCr }), null), true);
+  // Open PR in openRows matching current branch -> show
   assert.equal(
     shouldShowCreateBar(makeStatus({ hasWorkingTreeChanges: true }), [
       { state: "open", headBranch: "feat/demo" },
     ]),
-    false,
+    true,
+  );
+  assert.equal(
+    shouldShowCreateBar(makeStatus(), [{ state: "open", headBranch: "feat/demo" }]),
+    true,
   );
   // Closed/merged PR on same branch name does NOT hide create bar
   assert.equal(
@@ -120,6 +129,42 @@ test("resolveQuickAction covers GitHub PR and GitLab MR state matrix", () => {
     resolveQuickAction(makeStatus({ hasUpstream: true, aheadCount: 0, aheadOfDefaultCount: 3 }), false).label,
     "Create PR",
   );
+
+  // Open PR/MR changes actions: commit & push, push, and update instead of create
+  const openCr = {
+    number: 12,
+    title: "Demo",
+    url: "https://x",
+    isDraft: false,
+    baseBranch: "main",
+    headBranch: "feat/demo",
+  };
+  const openDirty = resolveQuickAction(makeStatus({ hasWorkingTreeChanges: true, openCr }), false);
+  assert.deepEqual(
+    { label: openDirty.label, action: openDirty.action, disabled: openDirty.disabled },
+    { label: "Commit & push", action: "commit_push", disabled: false },
+  );
+  const openAhead = resolveQuickAction(makeStatus({ hasUpstream: true, aheadCount: 2, openCr }), false);
+  assert.deepEqual(
+    { label: openAhead.label, action: openAhead.action },
+    { label: "Push", action: "push" },
+  );
+  const openClean = resolveQuickAction(
+    makeStatus({ hasUpstream: true, aheadCount: 0, aheadOfDefaultCount: 2, openCr }),
+    false,
+  );
+  assert.deepEqual(
+    { label: openClean.label, action: openClean.action },
+    { label: "Update PR", action: "update_pr" },
+  );
+  const openCleanGl = resolveQuickAction(
+    makeStatus({ provider: "gitlab", hasUpstream: true, aheadCount: 0, aheadOfDefaultCount: 2, openCr }),
+    false,
+  );
+  assert.deepEqual(
+    { label: openCleanGl.label, action: openCleanGl.action },
+    { label: "Update MR", action: "update_pr" },
+  );
 });
 
 test("buildActionMenuItems exposes commit, commit & push, and commit, push & create PR/MR with accurate disabled reasons", () => {
@@ -153,6 +198,46 @@ test("buildActionMenuItems exposes commit, commit & push, and commit, push & cre
   assert.equal(defaultCleanItems[1].disabled, false);
   assert.equal(defaultCleanItems[2].disabled, true);
   assert.match(defaultCleanItems[2].disabledReason, /feature branch/);
+
+  // With an open PR/MR, create stays available in the menu but grayed out and update is offered.
+  const openCr = {
+    number: 12,
+    title: "Demo",
+    url: "https://x",
+    isDraft: false,
+    baseBranch: "main",
+    headBranch: "feat/demo",
+  };
+  const openDirtyItems = buildActionMenuItems(
+    makeStatus({ hasWorkingTreeChanges: true, openCr }),
+    false,
+  );
+  assert.deepEqual(
+    openDirtyItems.map((i) => [i.id, i.action, i.disabled]),
+    [
+      ["commit", "commit", false],
+      ["commit_push", "commit_push", false],
+      ["pr", "commit_push_pr", true],
+      ["update", "update_pr", false],
+    ],
+  );
+  assert.match(openDirtyItems[2].disabledReason, /already exists/);
+  assert.match(openDirtyItems[3].label, /Update PR/);
+
+  const openCleanItems = buildActionMenuItems(
+    makeStatus({ hasUpstream: true, aheadCount: 0, aheadOfDefaultCount: 2, openCr }),
+    false,
+  );
+  assert.deepEqual(
+    openCleanItems.map((i) => [i.id, i.action, i.disabled]),
+    [
+      ["commit", "commit", true],
+      ["push", "push", true],
+      ["pr", "create_pr", true],
+      ["update", "update_pr", false],
+    ],
+  );
+  assert.match(openCleanItems[2].disabledReason, /already exists/);
 });
 
 test("default branch confirmation, feature-branch unavailability, and elapsed formatting", () => {

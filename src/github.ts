@@ -477,6 +477,19 @@ export class GitHubProvider {
     return await this.view(target, number);
   }
 
+  async update(
+    target: RepoTarget,
+    number: number,
+    input: { title?: string | undefined; body?: string | undefined },
+  ): Promise<CrSummary> {
+    const args = ["pr", "edit", String(number)];
+    if (input.title !== undefined) args.push("--title", input.title);
+    if (input.body !== undefined) args.push("--body-file", "-");
+    const result = await this.gh(args, target, { stdin: input.body });
+    if (result.exitCode !== 0) throw ghFailure(`update ${ref(target, number)}`, result);
+    return await this.view(target, number);
+  }
+
   async setLabels(
     target: RepoTarget,
     number: number,
