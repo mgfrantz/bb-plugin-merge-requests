@@ -1,5 +1,6 @@
 // Pure UI state & copy helpers for the T3-style git action split button,
 // dropdown menu, default-branch confirmation, and progress indicator.
+// (Local smoke-test modification.)
 import type { UiCheckoutStatus, UiGitStackedAction, UiSummary } from "../../ui-contract.js";
 import type { ProviderKind } from "./shared.js";
 
