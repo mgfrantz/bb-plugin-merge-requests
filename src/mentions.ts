@@ -7,7 +7,7 @@ import type {
   PluginMentionItem,
   PluginMentionSearchContext,
 } from "@get-bb/plugin-sdk";
-import { resolveHostId } from "./exec.js";
+import { resolveHostId, type ToolPaths } from "./exec.js";
 import { detailText } from "./format.js";
 import { repoIdentityKey, type RepoHistoryStore } from "./repo-history.js";
 import { MrService, type DetectedRepo } from "./service.js";
@@ -253,7 +253,7 @@ export class MrMentionProvider {
 
   constructor(
     private readonly bb: BbPluginApi,
-    private readonly getCliPaths: () => Promise<Partial<Record<"gh" | "glab", string>>>,
+    private readonly getCliPaths: () => Promise<ToolPaths>,
     private readonly repoHistory?: RepoHistoryStore,
   ) {}
 

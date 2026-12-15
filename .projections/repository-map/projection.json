@@ -1,0 +1,7 @@
+{
+  "$schema": "https://schemas.projections.githubnext.com/definition/v0.json",
+  "id": "repository-map",
+  "title": "Repository map",
+  "extractor": "repository-map",
+  "renderer": "file-packing"
+}

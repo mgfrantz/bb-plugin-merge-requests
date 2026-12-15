@@ -4,7 +4,7 @@
 // with `#` mentions even outside that repo's thread).
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { HostRunner, resolveHostId } from "./exec.js";
+import { HostRunner, resolveHostId, type ToolPaths } from "./exec.js";
 import { resolveTargetFromRemoteUrl } from "./resolve.js";
 import { GitHubAuth, GitLabAuth } from "./service.js";
 import type { ProviderKind, RepoTarget } from "./types.js";
@@ -78,7 +78,7 @@ export class RepoHistoryStore {
 
   constructor(
     private readonly bb: BbPluginApi,
-    private readonly getCliPaths: () => Promise<Partial<Record<"gh" | "glab", string>>>,
+    private readonly getCliPaths: () => Promise<ToolPaths>,
   ) {}
 
   private async load(): Promise<Map<string, StoredRepoRecord>> {

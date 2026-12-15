@@ -22,6 +22,7 @@ import type {
 import { DetailView } from "./detail-view.js";
 import { GitActionsBar } from "./git-actions-bar.js";
 import { shouldShowCreateBar } from "./git-actions.logic.js";
+import { ProjectionsView } from "./projections-panel.js";
 import { RepoPicker } from "./repo-picker.js";
 import {
   BTN_SECONDARY,
@@ -51,6 +52,46 @@ interface CrPreset {
   provider: ProviderKind;
   repository: string;
   number: number | null;
+}
+
+type PanelSurface = "changes" | "projections";
+
+function SurfaceSwitch(props: {
+  value: PanelSurface;
+  onChange: (next: PanelSurface) => void;
+}) {
+  return (
+    <div
+      role="tablist"
+      aria-label="Merge Requests panel surface"
+      className="inline-flex shrink-0 self-start rounded-lg bg-muted p-0.5"
+    >
+      {(
+        [
+          ["changes", "Changes"],
+          ["projections", "Projections"],
+        ] as const
+      ).map(([key, label]) => {
+        const active = props.value === key;
+        return (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            className={`rounded-md px-3 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+              active
+                ? "bg-background text-foreground shadow-2xs"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+            onClick={() => props.onChange(key)}
+          >
+            {label}
+          </button>
+        );
+      })}
+    </div>
+  );
 }
 
 /** The thread tab hands the panel the thread, so it can auto-detect the repo. */
@@ -112,6 +153,7 @@ export function Panel({
   const routePreset = useMemo(() => readRoutePreset(subPath), [subPath]);
   const effectivePreset = preset ?? routePreset;
   const rpc = useRpc<UiContract>();
+  const [surface, setSurface] = useState<PanelSurface>("changes");
 
   /** Thread tabs remember per thread; the sidebar page keeps one shared choice. */
   const storeKey = threadId != null && threadId.length > 0 ? `${pluginId}:target:${threadId}` : `${pluginId}:target`;
@@ -493,8 +535,22 @@ export function Panel({
     [loadList, loadCheckoutStatus, loadRepositories],
   );
 
+  if (threadId != null && threadId.length > 0 && surface === "projections") {
+    return (
+      <div className="flex h-full min-h-0 flex-col gap-2 p-3.5 text-sm text-foreground">
+        <SurfaceSwitch value={surface} onChange={setSurface} />
+        <div className="min-h-0 flex-1">
+          <ProjectionsView threadId={threadId} />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full flex-col gap-3 overflow-y-auto p-3.5 text-sm text-foreground">
+      {threadId != null && threadId.length > 0 && (
+        <SurfaceSwitch value={surface} onChange={setSurface} />
+      )}
       {/* Repository picker & toolbar header */}
       <header className="flex flex-col gap-2">
         <div className="flex items-center gap-1.5">

@@ -8,12 +8,21 @@ import { PluginCliError, cliCommand, defineCli, type BbPluginApi } from "@get-bb
 import { z } from "zod";
 import { detailText, resultText, statusText, summariesText } from "./src/format.js";
 import { MrError } from "./src/errors.js";
-import { resolveHostId } from "./src/exec.js";
+import { HostRunner, resolveHostId, type ToolPaths } from "./src/exec.js";
 import { readCheckoutStatus, readLocalStatus, runStackedGitAction } from "./src/git-workflow.js";
 import { discoverCheckoutHooks, runHook } from "./src/hooks.js";
 import { formatHookAgentPrompt, HookRunStore } from "./src/hook-runs.js";
 import { tailOutput } from "./src/hook-utils.js";
 import { MrMentionProvider } from "./src/mentions.js";
+import {
+  formatProjectionFeedbackPrompt,
+  loadProjectionWorkspace,
+  projectionAgentPrompt,
+  resolveProjectionCheckout,
+  runProjectionDiff,
+  runProjectionReview,
+} from "./src/projections.js";
+import { isValidProjectionId } from "./src/projection-shared.js";
 import { RepoHistoryStore } from "./src/repo-history.js";
 import { MrService } from "./src/service.js";
 import type { RepoTarget } from "./src/types.js";
@@ -67,7 +76,7 @@ async function runCommand(
   bb: BbPluginApi,
   ctx: { threadId?: string | null; cwd?: string | null; signal?: AbortSignal },
   json: boolean,
-  paths: Partial<Record<"gh" | "glab", string>>,
+  paths: ToolPaths,
   announce: boolean,
   onTargetUsed: (target: RepoTarget, contributed: boolean) => void | Promise<void>,
   work: (service: MrService) => Promise<{ text: string; summary?: unknown }>,
@@ -141,6 +150,14 @@ export {
   summarizeHookOutput,
   tailOutput,
 } from "./src/hook-utils.js";
+export {
+  formatProjectionFeedbackPrompt,
+  normalizeComparisonDocument,
+  normalizeExtractionDocument,
+  projectionTargetDigest,
+  starterProjectionDefinition,
+} from "./src/projections.js";
+export { isValidProjectionId } from "./src/projection-shared.js";
 
 export default async function plugin(bb: BbPluginApi) {
   bb.log.info("loaded");
@@ -156,15 +173,24 @@ export default async function plugin(bb: BbPluginApi) {
       label: "glab binary path (optional override)",
       default: "",
     },
+    projectionsCliPath: {
+      type: "string",
+      label: "projections CLI path (optional override)",
+      default: "",
+    },
   });
 
   /** Optional explicit binary paths; empty strings mean "probe the usual spots". */
-  async function cliPaths(): Promise<Partial<Record<"gh" | "glab", string>>> {
+  async function cliPaths(): Promise<ToolPaths> {
     try {
       const values = await settings.get();
       return {
         gh: typeof values.githubCliPath === "string" && values.githubCliPath.length > 0 ? values.githubCliPath : undefined,
         glab: typeof values.gitlabCliPath === "string" && values.gitlabCliPath.length > 0 ? values.gitlabCliPath : undefined,
+        projections:
+          typeof values.projectionsCliPath === "string" && values.projectionsCliPath.length > 0
+            ? values.projectionsCliPath
+            : undefined,
       };
     } catch {
       return {};
@@ -184,7 +210,7 @@ export default async function plugin(bb: BbPluginApi) {
   const runCli = (
     ctx: { threadId?: string | null; cwd?: string | null; signal?: AbortSignal },
     json: boolean,
-    paths: Partial<Record<"gh" | "glab", string>>,
+    paths: ToolPaths,
     announce: boolean,
     work: (service: MrService) => Promise<{ text: string; summary?: unknown }>,
   ) => runCommand(bb, ctx, json, paths, announce, recordTargetUsed, work);
@@ -694,9 +720,9 @@ export default async function plugin(bb: BbPluginApi) {
   async function toolContext(ctx: { threadId?: string | null }): Promise<{
     threadId?: string | null;
     cwd?: string | null;
-    paths: Partial<Record<"gh" | "glab", string>>;
+    paths: ToolPaths;
   }> {
-    const paths: Partial<Record<"gh" | "glab", string>> = {};
+    const paths: ToolPaths = {};
     {
       const values = await cliPaths();
       if (values.gh != null) paths.gh = values.gh;
@@ -719,13 +745,34 @@ export default async function plugin(bb: BbPluginApi) {
 
   function makeService(
     bb: BbPluginApi,
-    context: { threadId?: string | null; cwd?: string | null; paths?: Partial<Record<"gh" | "glab", string>> },
+    context: { threadId?: string | null; cwd?: string | null; paths?: ToolPaths },
   ): MrService {
     return new MrService(
       bb,
       { threadId: context.threadId, cwd: context.cwd, onTargetUsed: recordTargetUsed },
       context.paths ?? {},
     );
+  }
+
+  async function projectionClient(threadId: string): Promise<{ runner: HostRunner; cwd: string }> {
+    const checkout = await resolveProjectionCheckout(bb, threadId);
+    const runner = new HostRunner(bb, checkout.hostId, await cliPaths());
+    return { runner, cwd: checkout.cwd };
+  }
+
+  async function sendProjectionPrompt(threadId: string, text: string): Promise<void> {
+    try {
+      await bb.sdk.threads.send({
+        threadId,
+        mode: "auto",
+        input: [{ type: "text", mentions: [], text }],
+      });
+    } catch (error) {
+      throw new MrError(
+        `Could not send the prompt to the agent: ${error instanceof Error ? error.message : String(error)}`,
+        "failed",
+      );
+    }
   }
 
   bb.agents.registerTool({
@@ -1291,6 +1338,67 @@ export default async function plugin(bb: BbPluginApi) {
         mentions.invalidateRepository(result.pr.summary.provider, result.pr.summary.repository);
       }
       return result;
+    },
+    projectionsWorkspace: async (input) => {
+      const { runner, cwd } = await projectionClient(input.threadId);
+      return { workspace: await loadProjectionWorkspace(runner, cwd) };
+    },
+    projectionsSetup: async (input) => {
+      if (!isValidProjectionId(input.id)) {
+        throw new MrError(
+          `"${input.id}" is not a valid projection ID (letters, digits, ".", "_" and "-", starting with a letter or digit).`,
+          "invalid_value",
+        );
+      }
+      const { runner, cwd } = await projectionClient(input.threadId);
+      await runner.projectionsSetup(cwd, input.id, input.title);
+      return { workspace: await loadProjectionWorkspace(runner, cwd) };
+    },
+    projectionsReview: async (input) => {
+      const { runner, cwd } = await projectionClient(input.threadId);
+      const workspace = await loadProjectionWorkspace(runner, cwd);
+      const review = await runProjectionReview(
+        runner,
+        workspace.root,
+        {
+          projectionId: input.projectionId,
+          mode: input.mode,
+          baseRef: input.baseRef,
+          trust: input.trust,
+        },
+        workspace,
+      );
+      return { review };
+    },
+    projectionsDiff: async (input) => {
+      const { runner, cwd } = await projectionClient(input.threadId);
+      const workspace = await loadProjectionWorkspace(runner, cwd);
+      const diff = await runProjectionDiff(
+        runner,
+        workspace.root,
+        { path: input.path, mode: input.mode, baseRef: input.baseRef },
+        workspace,
+      );
+      return { diff };
+    },
+    projectionsSaveAnnotations: async (input) => {
+      const { runner, cwd } = await projectionClient(input.threadId);
+      const saved = await runner.projectionsSaveAnnotations(cwd, input.annotations);
+      return saved;
+    },
+    projectionsAgentPrompt: async (input) => {
+      await sendProjectionPrompt(input.threadId, projectionAgentPrompt(input.kind));
+      return { sent: true };
+    },
+    projectionsSendFeedback: async (input) => {
+      const text = formatProjectionFeedbackPrompt({
+        projectionId: input.projectionId,
+        projectionTitle: input.projectionTitle,
+        rangeLabel: input.rangeLabel,
+        items: input.items,
+      });
+      await sendProjectionPrompt(input.threadId, text);
+      return { sent: true };
     },
   });
 

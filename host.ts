@@ -4,11 +4,21 @@
 // CLI credentials (gh auth login / glab auth login / tokens in the daemon
 // environment). The server calls it through the contract's RPC.
 import { execFile, type ExecFileException } from "node:child_process";
-import { readFile, stat } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { EXEC_MAX_BYTES, hostContract, type ExecTool } from "./contract.js";
 import { parsePreCommitConfig, pyprojectDeclaresPreCommit } from "./src/hook-utils.js";
+import {
+  PROJECTION_ANNOTATIONS_FILE,
+  PROJECTION_DIRECTORY,
+  PROJECTION_LEGACY_DIRECTORY,
+  projectionAnnotationSchema,
+  starterProjectionDefinition,
+  type ProjectionAnnotation,
+  type ProjectionDefinitionInfo,
+  type ProjectionHostWorkspace,
+} from "./src/projection-shared.js";
 
 /** Common install locations probed when the daemon PATH lacks the tool. */
 const SEARCH_PATHS: Record<ExecTool, readonly string[]> = {
@@ -30,6 +40,15 @@ const SEARCH_PATHS: Record<ExecTool, readonly string[]> = {
     "/usr/bin/uv",
     "~/.local/bin/uv",
     "~/.cargo/bin/uv",
+  ],
+  projections: [
+    "projections",
+    "gh-projections",
+    "/opt/homebrew/bin/projections",
+    "/usr/local/bin/projections",
+    "/usr/bin/projections",
+    "~/.local/bin/projections",
+    "~/.projections/bin/projections",
   ],
 };
 
@@ -202,6 +221,172 @@ async function isUvManagedPreCommitProject(root: string): Promise<boolean> {
   return false;
 }
 
+async function requireCheckoutRoot(cwd: string, signal: AbortSignal): Promise<string> {
+  const rootResult = await runGit(cwd, ["rev-parse", "--show-toplevel"], signal);
+  if (rootResult === null || rootResult.exitCode !== 0 || rootResult.stdout.trim().length === 0) {
+    throw new Error(`Not a Git checkout: ${cwd}`);
+  }
+  return rootResult.stdout.trim();
+}
+
+async function directoryExists(target: string): Promise<boolean> {
+  try {
+    return (await stat(target)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function parseProjectionDefinition(
+  raw: string,
+  expectedId: string,
+  directory: string,
+  definitionFile: string,
+): ProjectionDefinitionInfo {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`Invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Projection definition must be a JSON object");
+  }
+  if (!("id" in parsed) || typeof parsed.id !== "string") throw new Error("Missing projection id");
+  const id = parsed.id.trim();
+  if (id.length === 0) throw new Error("Missing projection id");
+  if (id !== expectedId) {
+    throw new Error(`Definition id "${id}" does not match its folder/file name "${expectedId}"`);
+  }
+  const rawExtractor = "extractor" in parsed ? parsed.extractor : undefined;
+  const extractor =
+    typeof rawExtractor === "string" && rawExtractor.trim().length > 0
+      ? rawExtractor
+      : rawExtractor !== null && typeof rawExtractor === "object"
+        ? "custom"
+        : null;
+  if (extractor === null) throw new Error("Missing extractor");
+  const rawRenderer = "renderer" in parsed ? parsed.renderer : undefined;
+  const renderer =
+    typeof rawRenderer === "string" && rawRenderer.trim().length > 0
+      ? rawRenderer
+      : rawRenderer !== null && typeof rawRenderer === "object"
+        ? "custom"
+        : "graph";
+  const rawTitle = "title" in parsed ? parsed.title : undefined;
+  return {
+    id,
+    title: typeof rawTitle === "string" && rawTitle.trim().length > 0 ? rawTitle : id,
+    directory,
+    definitionFile,
+    extractor,
+    renderer,
+    // Command extractors run repository code; built-ins that execute a
+    // toolchain are reported by the CLI's TRUST_REQUIRED error instead.
+    needsTrust: typeof rawExtractor === "object" && rawExtractor !== null,
+  };
+}
+
+async function readAnnotations(file: string): Promise<ProjectionAnnotation[]> {
+  let raw: string;
+  try {
+    raw = await readFile(file, "utf8");
+  } catch {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    let list: unknown = null;
+    if (
+      parsed !== null &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      "annotations" in parsed
+    ) {
+      list = parsed.annotations;
+    }
+    if (!Array.isArray(list)) return [];
+    const annotations: ProjectionAnnotation[] = [];
+    for (const entry of list) {
+      const checked = projectionAnnotationSchema.safeParse(entry);
+      if (checked.success) annotations.push(checked.data);
+    }
+    return annotations;
+  } catch {
+    return [];
+  }
+}
+
+async function readProjectionWorkspace(root: string): Promise<ProjectionHostWorkspace> {
+  const definitions: ProjectionDefinitionInfo[] = [];
+  const invalidDefinitions: { path: string; error: string }[] = [];
+  for (const dir of [PROJECTION_LEGACY_DIRECTORY, PROJECTION_DIRECTORY]) {
+    const dirPath = path.join(root, dir);
+    let entries;
+    try {
+      entries = await readdir(dirPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const entryPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        const definitionPath = path.join(entryPath, "projection.json");
+        let raw: string;
+        try {
+          raw = await readFile(definitionPath, "utf8");
+        } catch {
+          continue; // A folder without projection.json is shared code or plugin data.
+        }
+        const relativeFile = `${dir}/${entry.name}/projection.json`;
+        try {
+          definitions.push(
+            parseProjectionDefinition(raw, entry.name, `${dir}/${entry.name}`, relativeFile),
+          );
+        } catch (error) {
+          invalidDefinitions.push({
+            path: relativeFile,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      } else if (entry.isFile() && entry.name.endsWith(".json") && entry.name !== "environment.json") {
+        // Deprecated flat layout: <id>.json directly in the definition directory.
+        const id = entry.name.slice(0, -".json".length);
+        const relativeFile = `${dir}/${entry.name}`;
+        try {
+          const raw = await readFile(entryPath, "utf8");
+          definitions.push(parseProjectionDefinition(raw, id, dir, relativeFile));
+        } catch (error) {
+          invalidDefinitions.push({
+            path: relativeFile,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+  }
+  definitions.sort((a, b) => a.id.localeCompare(b.id));
+  invalidDefinitions.sort((a, b) => a.path.localeCompare(b.path));
+
+  const hasPreferred = await directoryExists(path.join(root, PROJECTION_DIRECTORY));
+  const hasLegacy = await directoryExists(path.join(root, PROJECTION_LEGACY_DIRECTORY));
+  const definitionDirectory = hasPreferred
+    ? PROJECTION_DIRECTORY
+    : hasLegacy
+      ? PROJECTION_LEGACY_DIRECTORY
+      : null;
+  const annotationDirectory = hasPreferred || !hasLegacy ? PROJECTION_DIRECTORY : PROJECTION_LEGACY_DIRECTORY;
+  const annotationsFile = `${annotationDirectory}/${PROJECTION_ANNOTATIONS_FILE}`;
+  return {
+    root,
+    definitionDirectory,
+    definitions,
+    invalidDefinitions,
+    annotations: await readAnnotations(path.join(root, annotationsFile)),
+    annotationsFile,
+  };
+}
+
 export default experimental_defineHostEntry({
   contract: hostContract,
   handlers: {
@@ -253,6 +438,61 @@ export default experimental_defineHostEntry({
         }
       }
       return { hooks: [] };
+    },
+
+    projectionsWorkspace: async (input, context) => {
+      const root = await requireCheckoutRoot(input.cwd, context.signal);
+      return await readProjectionWorkspace(root);
+    },
+
+    projectionsSetup: async (input, context) => {
+      const root = await requireCheckoutRoot(input.cwd, context.signal);
+      const relativeFile = `${PROJECTION_DIRECTORY}/${input.id}/projection.json`;
+      const target = path.join(root, relativeFile);
+      let exists = false;
+      try {
+        await stat(target);
+        exists = true;
+      } catch (error) {
+        if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") {
+          throw error;
+        }
+      }
+      if (exists) {
+        throw new Error(`${relativeFile} already exists; refusing to overwrite it.`);
+      }
+      await mkdir(path.dirname(target), { recursive: true });
+      try {
+        await writeFile(target, starterProjectionDefinition(input.id, input.title), {
+          encoding: "utf8",
+          flag: "wx",
+        });
+      } catch (error) {
+        throw new Error(
+          `Could not create ${relativeFile}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      return await readProjectionWorkspace(root);
+    },
+
+    projectionsSaveAnnotations: async (input, context) => {
+      const root = await requireCheckoutRoot(input.cwd, context.signal);
+      const hasPreferred = await directoryExists(path.join(root, PROJECTION_DIRECTORY));
+      const hasLegacy = await directoryExists(path.join(root, PROJECTION_LEGACY_DIRECTORY));
+      const directory =
+        hasPreferred || !hasLegacy ? PROJECTION_DIRECTORY : PROJECTION_LEGACY_DIRECTORY;
+      const relativeFile = `${directory}/${PROJECTION_ANNOTATIONS_FILE}`;
+      const target = path.join(root, relativeFile);
+      await mkdir(path.dirname(target), { recursive: true });
+      const body = `${JSON.stringify(
+        { format: "bb.projections.annotations", version: 0, annotations: input.annotations },
+        null,
+        2,
+      )}\n`;
+      const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
+      await writeFile(temporary, body, "utf8");
+      await rename(temporary, target);
+      return { annotations: input.annotations, annotationsFile: relativeFile };
     },
 
     exec: async (input, context) => {

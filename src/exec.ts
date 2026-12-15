@@ -3,9 +3,15 @@
 // codes preserved.
 import { hostContract, type ExecTool } from "../contract.js";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type {
+  ProjectionAnnotation,
+  ProjectionHostWorkspace,
+} from "./projection-shared.js";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const SLOW_TIMEOUT_MS = 180_000;
+
+export type ToolPaths = Partial<Record<ExecTool, string>>;
 
 export interface RunInput {
   readonly tool: ExecTool;
@@ -73,8 +79,33 @@ export class HostRunner {
   constructor(
     private readonly bb: BbPluginApi,
     private readonly hostId: string,
-    private readonly paths: Partial<Record<ExecTool, string>> = {},
+    private readonly paths: ToolPaths = {},
   ) {}
+
+  async projectionsWorkspace(cwd: string): Promise<ProjectionHostWorkspace> {
+    return await this.bb.hosts.experimental_client({
+      contract: hostContract,
+    }).call("projectionsWorkspace", { cwd }, { hostId: this.hostId, timeoutMs: 20_000 });
+  }
+
+  async projectionsSetup(cwd: string, id: string, title: string): Promise<ProjectionHostWorkspace> {
+    return await this.bb.hosts.experimental_client({
+      contract: hostContract,
+    }).call("projectionsSetup", { cwd, id, title }, { hostId: this.hostId, timeoutMs: 20_000 });
+  }
+
+  async projectionsSaveAnnotations(
+    cwd: string,
+    annotations: readonly ProjectionAnnotation[],
+  ): Promise<{ annotations: ProjectionAnnotation[]; annotationsFile: string }> {
+    return await this.bb.hosts.experimental_client({
+      contract: hostContract,
+    }).call(
+      "projectionsSaveAnnotations",
+      { cwd, annotations: [...annotations] },
+      { hostId: this.hostId, timeoutMs: 20_000 },
+    );
+  }
 
   async run(input: RunInput): Promise<RunResult> {
     const timeoutMs = input.timeoutMs ?? (input.slow ? SLOW_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
