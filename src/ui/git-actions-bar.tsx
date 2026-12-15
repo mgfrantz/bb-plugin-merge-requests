@@ -141,6 +141,7 @@ export function GitActionsBar(props: {
 
   const [running, setRunning] = useState<RunningActionState | null>(null);
   const [hookRun, setHookRun] = useState<string | null>(null);
+  const [sendingHookId, setSendingHookId] = useState<string | null>(null);
   const [hookStates, setHookStates] = useState<Record<string, HookViewState>>({});
   const [expandedHooks, setExpandedHooks] = useState<Record<string, boolean>>({});
   const hookBusyRef = useRef(false);
@@ -177,6 +178,7 @@ export function GitActionsBar(props: {
   useEffect(() => {
     setHookStates({});
     setExpandedHooks({});
+    setSendingHookId(null);
   }, [checkoutKey]);
 
   useEffect(() => {
@@ -379,6 +381,29 @@ export function GitActionsBar(props: {
       const current = prev[hookId] ?? hookStates[hookId]?.status === "fail";
       return { ...prev, [hookId]: !current };
     });
+  };
+
+  const sendHookToAgent = async (hook: UiHookDefinition): Promise<void> => {
+    const state = hookStates[hook.id];
+    if (state == null || state.status === "running" || sendingHookId != null) return;
+    setSendingHookId(hook.id);
+    try {
+      await rpc.call("sendHookToAgent", {
+        ...targetOf(selection),
+        threadId,
+        hookId: hook.id,
+        hookName: hook.name,
+        status: state.status,
+        durationMs: state.durationMs ?? 0,
+        summary: (state.summary ?? "").slice(0, 1000),
+        outputTail: (state.outputTail ?? "").slice(-20_000),
+      });
+      toast.success(`Sent ${hook.name} output to the agent`);
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setSendingHookId(null);
+    }
   };
 
   const openCustomizeDialog = () => {
@@ -653,9 +678,11 @@ export function GitActionsBar(props: {
           runningHookId={hookRun}
           busy={isRunning}
           expanded={expandedHooks}
+          sendingHookId={sendingHookId}
           onToggle={toggleHookOutput}
           onRun={(hook) => void runHooks([hook])}
           onRunAll={() => void runHooks(hooks)}
+          onSendToAgent={(hook) => void sendHookToAgent(hook)}
         />
       </div>
 

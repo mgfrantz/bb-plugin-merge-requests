@@ -37,6 +37,7 @@ export interface HookProgressPayload {
 }
 
 type GitProgressEmitter = (phase: GitProgressPhase, label: string, hook?: HookProgressPayload) => void;
+type HookResultObserver = (hook: HookDefinition, result: HookRunResult) => void;
 
 function hookProgressLabel(hook: HookDefinition, result: HookRunResult): string {
   if (result.status === "pass") return `${hook.name} passed`;
@@ -695,6 +696,7 @@ async function commitViaDirectGit(
   input: RunGitActionInput,
   hooks: readonly HookDefinition[],
   emitProgress: GitProgressEmitter,
+  onHookResult: HookResultObserver | undefined,
   draftedMessage: string | null = null,
 ): Promise<UiGitActionResult["commit"]> {
   const unmerged = await runner.run({
@@ -764,6 +766,7 @@ async function commitViaDirectGit(
       });
       const result = await runHook(runner, checkout.cwd, hook);
       hookResults.push(result);
+      onHookResult?.(hook, result);
       emitProgress("hook", hookProgressLabel(hook, result), {
         ...result,
         name: hook.name,
@@ -825,6 +828,7 @@ async function runCommitStep(
   input: RunGitActionInput,
   hooks: readonly HookDefinition[],
   emitProgress: GitProgressEmitter,
+  onHookResult: HookResultObserver | undefined,
 ): Promise<UiGitActionResult["commit"]> {
   if (!status.hasWorkingTreeChanges) {
     return { status: "skipped_no_changes" };
@@ -873,6 +877,7 @@ async function runCommitStep(
     input,
     hooks,
     emitProgress,
+    onHookResult,
     draftedMessage,
   );
 }
@@ -997,6 +1002,7 @@ export async function runStackedGitAction(
   service: MrService,
   checkout: CheckoutContext,
   input: RunGitActionInput,
+  onHookResult?: HookResultObserver,
 ): Promise<UiGitActionResult> {
   const runner = service.runnerForHost(checkout.hostId);
   const terms = crTermsFor(checkout.target.provider);
@@ -1122,7 +1128,7 @@ export async function runStackedGitAction(
     }
 
     try {
-      commitStep = await runCommitStep(bb, runner, checkout, initial, input, hooks, emitProgress);
+      commitStep = await runCommitStep(bb, runner, checkout, initial, input, hooks, emitProgress, onHookResult);
     } catch (error) {
       // Best-effort rollback of the empty feature branch if no commit landed.
       const currentHeadRes = await runner.run({
@@ -1166,7 +1172,7 @@ export async function runStackedGitAction(
 
     branchStep = { status: "created", name: branchName };
   } else if (wantsCommit) {
-    commitStep = await runCommitStep(bb, runner, checkout, initial, input, hooks, emitProgress);
+    commitStep = await runCommitStep(bb, runner, checkout, initial, input, hooks, emitProgress, onHookResult);
   }
 
   const afterCommit = await readLocalStatus(runner, checkout.cwd, { includeNumstat: false });

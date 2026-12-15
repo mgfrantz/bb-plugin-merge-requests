@@ -47,7 +47,10 @@ plugin does not hold credentials itself.
    expected behavior, not a failure.
 
 The `mr_*` agent tools (mr_list, mr_view, mr_create, mr_comment, mr_review,
-mr_merge, mr_tag) do the same from a thread without a shell. Users can also
+mr_merge, mr_tag, mr_hook_results) do the same from a thread without a shell.
+Use `mr_hook_results` to inspect recent pre-commit hook successes and failures
+(summaries and output tails) for the thread's checkout; hook failures may also
+be sent into the conversation from the Merge Requests panel. Users can also
 type `#` in the chat composer to autocomplete pull/merge requests from the
 current repository; picked mentions resolve into agent-only context at send
 time.

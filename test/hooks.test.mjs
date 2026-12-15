@@ -119,6 +119,7 @@ test("hook output helpers strip ANSI, tail, combine, and summarize statuses", ()
 function makeHookHost({ hooks, onPreCommit, rawHookResult = null, preCommitRunner = "host" }) {
   const execCalls = [];
   const state = { committed: false };
+  const sentMessages = [];
   const { bb, harness } = createFakePluginHost({
     pluginId: "merge-requests",
     sdk: {
@@ -131,6 +132,10 @@ function makeHookHost({ hooks, onPreCommit, rawHookResult = null, preCommitRunne
             environmentId: "env_gh",
             title: "Hook test",
           }),
+        send: async (message) => {
+          sentMessages.push(message);
+          return { ok: true, delivery: "sent", messageSequence: 1 };
+        },
       },
       environments: {
         get: async () => ({ id: "env_gh", hostId: "host_1", path: "/repos/widget" }),
@@ -203,7 +208,7 @@ function makeHookHost({ hooks, onPreCommit, rawHookResult = null, preCommitRunne
       throw new Error(`Unexpected exec: ${JSON.stringify(input)}`);
     },
   });
-  return { bb, harness, execCalls, state };
+  return { bb, harness, execCalls, state, sentMessages };
 }
 
 test("checkoutStatus exposes discovered hooks and runGitHook runs one hook on changed files", async () => {
@@ -247,6 +252,116 @@ test("checkoutStatus exposes discovered hooks and runGitHook runs one hook on ch
       }),
     /No pre-commit hook named "missing"/,
   );
+
+  await harness.lifecycle.dispose();
+});
+
+test("mr_hook_results exposes recorded hook successes and failures", async () => {
+  const hookList = [
+    { id: "lint", name: "Lint", source: "pre-commit" },
+    { id: "test", name: "Tests", source: "pre-commit" },
+  ];
+  const { bb, harness } = makeHookHost({
+    hooks: hookList,
+    onPreCommit: (input) =>
+      input.args[1] === "lint"
+        ? {
+            exitCode: 1,
+            stdout: "lint........................Failed\n- hook id: lint\n- exit code: 1\nsrc/a.ts:1: bad\n",
+            stderr: "",
+          }
+        : { exitCode: 0, stdout: "test........................Passed\n", stderr: "" },
+  });
+  await plugin(bb);
+
+  await harness.behavior.callRpc("runGitHook", {
+    threadId: "thr_1",
+    github: "acme/widget",
+    hookId: "lint",
+  });
+  await harness.behavior.callRpc("runGitHook", {
+    threadId: "thr_1",
+    github: "acme/widget",
+    hookId: "test",
+  });
+
+  const raw = await harness.behavior.callAgentTool("mr_hook_results", {}, { threadId: "thr_1" });
+  const results = JSON.parse(raw);
+  assert.deepEqual(results.counts, { pass: 1, fixed: 0, fail: 1, total: 2 });
+  assert.deepEqual(
+    results.runs.map((run) => [run.hookId, run.hookName, run.status, run.source]),
+    [
+      ["test", "Tests", "pass", "run"],
+      ["lint", "Lint", "fail", "run"],
+    ],
+  );
+  assert.match(results.runs[1].outputTail, /src\/a\.ts:1: bad/);
+  assert.equal(results.runs[1].repository, "acme/widget");
+
+  const failuresOnly = JSON.parse(
+    await harness.behavior.callAgentTool("mr_hook_results", { status: "fail" }, { threadId: "thr_1" }),
+  );
+  assert.deepEqual(failuresOnly.runs.map((run) => run.hookId), ["lint"]);
+
+  await harness.behavior.callRpc("sendHookToAgent", {
+    threadId: "thr_1",
+    github: "acme/widget",
+    hookId: "lint",
+    hookName: "Lint",
+    status: "fail",
+    durationMs: results.runs[1].durationMs,
+    summary: results.runs[1].summary,
+    outputTail: results.runs[1].outputTail,
+  });
+  const afterSend = JSON.parse(
+    await harness.behavior.callAgentTool("mr_hook_results", {}, { threadId: "thr_1" }),
+  );
+  assert.deepEqual(afterSend.counts, { pass: 1, fixed: 0, fail: 1, total: 2 });
+
+  const empty = await harness.behavior.callAgentTool(
+    "mr_hook_results",
+    {},
+    { threadId: "thr_other" },
+  );
+  assert.match(empty, /No pre-commit hook runs recorded/);
+
+  await harness.lifecycle.dispose();
+});
+
+test("sendHookToAgent posts the failure output to the thread and records it", async () => {
+  const { bb, harness, sentMessages } = makeHookHost({
+    hooks: [{ id: "lint", name: "Lint", source: "pre-commit" }],
+    onPreCommit: () => ({ exitCode: 0, stdout: "", stderr: "" }),
+  });
+  await plugin(bb);
+
+  const response = await harness.behavior.callRpc("sendHookToAgent", {
+    threadId: "thr_1",
+    github: "acme/widget",
+    hookId: "lint",
+    hookName: "Lint",
+    status: "fail",
+    durationMs: 1200,
+    summary: "src/a.ts:1: bad",
+    outputTail: "lint failed\nsrc/a.ts:1: bad",
+  });
+  assert.deepEqual(response, { sent: true });
+  assert.equal(sentMessages.length, 1);
+  const sent = sentMessages[0];
+  assert.equal(sent.threadId, "thr_1");
+  assert.equal(sent.mode, "auto");
+  assert.equal(sent.input.length, 1);
+  const text = sent.input[0].text;
+  assert.match(text, /Pre-commit hook "Lint"/);
+  assert.match(text, /failed in acme\/widget/);
+  assert.match(text, /src\/a\.ts:1: bad/);
+  assert.match(text, /Please inspect the failure/);
+
+  const results = JSON.parse(
+    await harness.behavior.callAgentTool("mr_hook_results", {}, { threadId: "thr_1" }),
+  );
+  assert.deepEqual(results.counts, { pass: 0, fixed: 0, fail: 1, total: 1 });
+  assert.equal(results.runs[0].hookId, "lint");
 
   await harness.lifecycle.dispose();
 });
@@ -421,6 +536,12 @@ test("a failing hook blocks the commit before git commit runs", async () => {
     execCalls.some((call) => call.tool === "git" && call.args[0] === "commit"),
     false,
   );
+  const results = JSON.parse(
+    await harness.behavior.callAgentTool("mr_hook_results", {}, { threadId: "thr_1" }),
+  );
+  assert.deepEqual(results.counts, { pass: 0, fixed: 0, fail: 1, total: 1 });
+  assert.equal(results.runs[0].source, "commit");
+  assert.match(results.runs[0].outputTail, /src\/a\.ts:1: bad lint/);
 
   await harness.lifecycle.dispose();
 });

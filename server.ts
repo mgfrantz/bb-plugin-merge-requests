@@ -11,6 +11,8 @@ import { MrError } from "./src/errors.js";
 import { resolveHostId } from "./src/exec.js";
 import { readCheckoutStatus, readLocalStatus, runStackedGitAction } from "./src/git-workflow.js";
 import { discoverCheckoutHooks, runHook } from "./src/hooks.js";
+import { formatHookAgentPrompt, HookRunStore } from "./src/hook-runs.js";
+import { tailOutput } from "./src/hook-utils.js";
 import { MrMentionProvider } from "./src/mentions.js";
 import { RepoHistoryStore } from "./src/repo-history.js";
 import { MrService } from "./src/service.js";
@@ -188,6 +190,7 @@ export default async function plugin(bb: BbPluginApi) {
   ) => runCommand(bb, ctx, json, paths, announce, recordTargetUsed, work);
 
   const mentions = new MrMentionProvider(bb, cliPaths, repoHistory);
+  const hookRuns = new HookRunStore();
 
   bb.ui.registerMentionProvider({
     id: "mr",
@@ -954,6 +957,50 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  bb.agents.registerTool({
+    name: "mr_hook_results",
+    description:
+      "Read recent pre-commit hook runs (pass, fixed, fail) for this thread's checkout, including summaries and output tails. Read-only.",
+    instructions:
+      "Use mr_hook_results to inspect recent pre-commit successes and failures before diagnosing commit or hook problems. Hook failures sent from the Merge Requests panel are also recorded here.",
+    presentation: { label: { pending: "Reading hook results", completed: "Read hook results" } },
+    parameters: z.object({
+      status: z.enum(["pass", "fixed", "fail"]).optional().describe("Only return runs with this status"),
+      hookId: z.string().min(1).max(200).optional().describe("Only return runs for this hook id"),
+      limit: z.number().int().min(1).max(25).default(10),
+    }),
+    async execute(input, ctx) {
+      try {
+        const counts = hookRuns.counts(ctx.threadId);
+        const runs = hookRuns.list(ctx.threadId, {
+          status: input.status,
+          hookId: input.hookId,
+          limit: input.limit,
+        });
+        if (counts.total === 0) {
+          return "No pre-commit hook runs recorded for this thread yet.";
+        }
+        return JSON.stringify({
+          counts,
+          runs: runs.map((run) => ({
+            hookId: run.hookId,
+            hookName: run.hookName,
+            status: run.status,
+            durationMs: run.durationMs,
+            summary: run.summary,
+            outputTail: tailOutput(run.outputTail, 6000),
+            filesChanged: run.filesChanged,
+            source: run.source,
+            repository: run.repository,
+            ranAt: new Date(run.ranAt).toISOString(),
+          })),
+        });
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  });
+
   // ---------------------------------------------------------------------------
   // The side panel's RPC: the same service, always with an explicit target and
   // no checkout cwd (the panel names the repository directly).
@@ -1154,7 +1201,50 @@ export default async function plugin(bb: BbPluginApi) {
         hook,
         filePaths.length > 0 ? { filePaths } : { allFiles: true },
       );
+      hookRuns.record({
+        threadId: input.threadId,
+        target: checkout.target,
+        hookId: hook.id,
+        hookName: hook.name,
+        result,
+        source: "run",
+      });
       return { result };
+    },
+    sendHookToAgent: async (input) => {
+      const repository = (input.github ?? input.gitlab ?? "").trim();
+      const provider = input.github != null ? "github" : input.gitlab != null ? "gitlab" : null;
+      const record = hookRuns.recordUnlessRecent({
+        threadId: input.threadId,
+        target:
+          provider != null && repository.length > 0
+            ? { provider, host: input.host?.trim() || null, repository }
+            : null,
+        hookId: input.hookId,
+        hookName: input.hookName,
+        result: {
+          hookId: input.hookId,
+          status: input.status,
+          durationMs: input.durationMs,
+          summary: input.summary,
+          outputTail: input.outputTail,
+          filesChanged: [],
+        },
+        source: "run",
+      });
+      try {
+        await bb.sdk.threads.send({
+          threadId: input.threadId,
+          mode: "auto",
+          input: [{ type: "text", mentions: [], text: formatHookAgentPrompt(record) }],
+        });
+      } catch (error) {
+        throw new MrError(
+          `Could not send the hook result to the agent: ${error instanceof Error ? error.message : String(error)}`,
+          "failed",
+        );
+      }
+      return { sent: true };
     },
     runGitAction: async (input) => {
       const service = makeService(bb, { threadId: input.threadId, cwd: null, paths: await cliPaths() });
@@ -1169,19 +1259,34 @@ export default async function plugin(bb: BbPluginApi) {
           "not-found",
         );
       }
-      const result = await runStackedGitAction(bb, service, checkout, {
-        threadId: input.threadId,
-        actionId: input.actionId,
-        action: input.action,
-        commitMessage: input.commitMessage,
-        featureBranch: input.featureBranch,
-        branchName: input.branchName,
-        filePaths: input.filePaths,
-        prTitle: input.prTitle,
-        prBody: input.prBody,
-        prBase: input.prBase,
-        draft: input.draft,
-      });
+      const result = await runStackedGitAction(
+        bb,
+        service,
+        checkout,
+        {
+          threadId: input.threadId,
+          actionId: input.actionId,
+          action: input.action,
+          commitMessage: input.commitMessage,
+          featureBranch: input.featureBranch,
+          branchName: input.branchName,
+          filePaths: input.filePaths,
+          prTitle: input.prTitle,
+          prBody: input.prBody,
+          prBase: input.prBase,
+          draft: input.draft,
+        },
+        (hook, hookResult) => {
+          hookRuns.record({
+            threadId: input.threadId,
+            target: checkout.target,
+            hookId: hook.id,
+            hookName: hook.name,
+            result: hookResult,
+            source: "commit",
+          });
+        },
+      );
       if (result.pr.summary != null) {
         mentions.invalidateRepository(result.pr.summary.provider, result.pr.summary.repository);
       }
@@ -1191,6 +1296,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.onDispose(() => {
     mentions.clear();
+    hookRuns.clear();
     repoHistory.clearMemoryCache();
     bb.log.info("disposed");
   });

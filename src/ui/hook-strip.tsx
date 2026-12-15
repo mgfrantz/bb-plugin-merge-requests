@@ -83,9 +83,11 @@ export function HookStrip(props: {
   runningHookId: string | null;
   busy: boolean;
   expanded: Readonly<Record<string, boolean>>;
+  sendingHookId: string | null;
   onToggle: (hookId: string) => void;
   onRun: (hook: UiHookDefinition) => void;
   onRunAll: () => void;
+  onSendToAgent: (hook: UiHookDefinition) => void;
 }) {
   if (props.hooks.length === 0) return null;
   return (
@@ -98,7 +100,10 @@ export function HookStrip(props: {
           const state = props.states[hook.id];
           const running = props.runningHookId === hook.id || state?.status === "running";
           const expanded = props.expanded[hook.id] ?? state?.status === "fail";
-          const canExpand = state != null && state.status !== "running" && (state.outputTail ?? "").length > 0;
+          const canExpand =
+            state != null &&
+            state.status !== "running" &&
+            ((state.outputTail ?? "").length > 0 || state.status === "fail");
           const title =
             state == null
               ? `Run ${hook.name}`
@@ -152,7 +157,8 @@ export function HookStrip(props: {
         const state = props.states[hook.id];
         if (state == null || state.status === "running") return null;
         const output = state.outputTail ?? "";
-        if (output.length === 0) return null;
+        if (output.length === 0 && state.status !== "fail") return null;
+        const displayOutput = output.length > 0 ? output : (state.summary ?? "");
         const expanded = props.expanded[hook.id] ?? state.status === "fail";
         if (!expanded) return null;
         return (
@@ -166,7 +172,18 @@ export function HookStrip(props: {
                 {state.summary != null && state.summary.length > 0 ? ` · ${state.summary}` : ""}
               </span>
               <div className="flex shrink-0 items-center gap-2">
-                <CopyOutputButton text={output} />
+                {state.status === "fail" && (
+                  <button
+                    type="button"
+                    disabled={props.sendingHookId != null}
+                    title="Send this hook failure to the thread agent"
+                    onClick={() => props.onSendToAgent(hook)}
+                    className="shrink-0 underline decoration-border underline-offset-2 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {props.sendingHookId === hook.id ? "Sending…" : "Send to agent"}
+                  </button>
+                )}
+                <CopyOutputButton text={displayOutput} />
                 <button
                   type="button"
                   className="shrink-0 underline decoration-border underline-offset-2 hover:text-foreground"
@@ -177,7 +194,7 @@ export function HookStrip(props: {
               </div>
             </div>
             <pre className="max-h-40 overflow-auto border-t border-border bg-background px-2 py-1.5 font-mono text-[10px] leading-relaxed whitespace-pre-wrap text-foreground">
-              {output}
+              {displayOutput.length > 0 ? displayOutput : "No output captured."}
             </pre>
           </div>
         );

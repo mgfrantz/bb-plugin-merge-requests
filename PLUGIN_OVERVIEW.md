@@ -20,15 +20,17 @@ The panel's git action bar also runs pre-commit hooks: `.pre-commit-config.yaml`
 hooks (via `pre-commit`) or a raw `.git/hooks/pre-commit` hook (via
 `git hook run`). Each hook can run alone or with `Run all` before committing;
 commits run the same hooks first, show per-hook status and output, restage
-formatter fixes, and stop before `git commit` when a hook fails.
+formatter fixes, and stop before `git commit` when a hook fails. Failed hook
+output can be copied or sent to the thread agent, and agents can pull recent
+successes and failures with `mr_hook_results`.
 
 ## Agent tools
 
 The plugin registers `mr_list`, `mr_view`, `mr_create`, `mr_comment`,
-`mr_review`, `mr_merge`, and `mr_tag` agent tools, so a thread can drive the
-whole review loop without a shell. A bundled `merge-requests` skill teaches
-agents the workflow, including checking CI and conflicts with `mr_view` before
-merging.
+`mr_review`, `mr_merge`, `mr_tag`, and `mr_hook_results` agent tools, so a
+thread can drive the whole review loop without a shell. A bundled
+`merge-requests` skill teaches agents the workflow, including checking CI and
+conflicts with `mr_view` before merging.
 
 ## How it runs
 
