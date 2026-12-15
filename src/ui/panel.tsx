@@ -718,6 +718,7 @@ export function Panel({
                 selection={selection}
                 status={effectiveCheckoutStatus}
                 busy={busy}
+                onStatusRefresh={() => void loadCheckoutStatus()}
                 onActionStarted={() => setError(null)}
                 onActionComplete={handleGitActionComplete}
                 onActionFailed={(message) => setError(message)}

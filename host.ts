@@ -4,14 +4,25 @@
 // CLI credentials (gh auth login / glab auth login / tokens in the daemon
 // environment). The server calls it through the contract's RPC.
 import { execFile, type ExecFileException } from "node:child_process";
+import { readFile, stat } from "node:fs/promises";
+import path from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { EXEC_MAX_BYTES, hostContract, type ExecTool } from "./contract.js";
+import { parsePreCommitConfig } from "./src/hook-utils.js";
 
 /** Common install locations probed when the daemon PATH lacks the tool. */
 const SEARCH_PATHS: Record<ExecTool, readonly string[]> = {
   gh: ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh", "/snap/bin/gh"],
   glab: ["glab", "/opt/homebrew/bin/glab", "/usr/local/bin/glab", "/usr/bin/glab", "/snap/bin/glab"],
   git: ["git", "/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"],
+  "pre-commit": [
+    "pre-commit",
+    "/opt/homebrew/bin/pre-commit",
+    "/usr/local/bin/pre-commit",
+    "/usr/bin/pre-commit",
+    "~/.local/bin/pre-commit",
+    "~/.local/pipx/venvs/pre-commit/bin/pre-commit",
+  ],
 };
 
 /** A child that never ran to completion. Its result says nothing about the tool. */
@@ -102,7 +113,11 @@ async function resolveBinary(
   const cached = resolvedCache.get(tool);
   if (cached !== undefined) return cached;
   let failed: unknown = null;
-  for (const candidate of SEARCH_PATHS[tool]) {
+  for (const rawCandidate of SEARCH_PATHS[tool]) {
+    const candidate =
+      rawCandidate.startsWith("~/") && process.env.HOME != null
+        ? path.join(process.env.HOME, rawCandidate.slice(2))
+        : rawCandidate;
     try {
       const result = await run(candidate, ["--version"], { timeoutMs: 8_000, signal });
       if (result.error === null) {
@@ -129,6 +144,66 @@ export default experimental_defineHostEntry({
       return resolved === null
         ? { path: null, version: null }
         : { path: resolved.path, version: resolved.version };
+    },
+
+    discoverHooks: async (input, context) => {
+      const git = await resolveBinary("git", null, context.signal);
+      const runGit = async (
+        args: readonly string[],
+      ): Promise<{ exitCode: number; stdout: string } | null> => {
+        if (git === null) return null;
+        try {
+          const result = await run(git.path, args, {
+            cwd: input.cwd,
+            timeoutMs: 10_000,
+            signal: context.signal,
+          });
+          const exitCode =
+            result.error === null
+              ? 0
+              : typeof result.error.code === "number"
+                ? result.error.code
+                : 1;
+          return { exitCode, stdout: result.stdout };
+        } catch {
+          return null;
+        }
+      };
+
+      const rootResult = await runGit(["rev-parse", "--show-toplevel"]);
+      const root =
+        rootResult !== null && rootResult.exitCode === 0 && rootResult.stdout.trim().length > 0
+          ? rootResult.stdout.trim()
+          : input.cwd;
+
+      for (const filename of [".pre-commit-config.yaml", ".pre-commit-config.yml"]) {
+        try {
+          const content = await readFile(path.join(root, filename), "utf8");
+          const parsed = parsePreCommitConfig(content);
+          if (parsed.length > 0) return { hooks: parsed };
+        } catch {
+          // Missing or unreadable config: try the next source.
+        }
+      }
+
+      const hooksPathResult = await runGit(["rev-parse", "--git-path", "hooks"]);
+      if (hooksPathResult !== null && hooksPathResult.exitCode === 0) {
+        const raw = hooksPathResult.stdout.trim();
+        if (raw.length > 0) {
+          const hookFile = path.join(path.resolve(input.cwd, raw), "pre-commit");
+          try {
+            const info = await stat(hookFile);
+            if (info.isFile()) {
+              return {
+                hooks: [{ id: "pre-commit", name: "pre-commit", source: "git-hook" as const }],
+              };
+            }
+          } catch {
+            // No raw git hook.
+          }
+        }
+      }
+      return { hooks: [] };
     },
 
     exec: async (input, context) => {

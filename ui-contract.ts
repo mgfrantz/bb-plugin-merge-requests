@@ -124,6 +124,21 @@ const checkoutOpenCrSchema = z.object({
   headBranch: z.string(),
 });
 
+const hookDefinitionSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  source: z.enum(["pre-commit", "git-hook"]),
+});
+
+const hookResultSchema = z.object({
+  hookId: z.string(),
+  status: z.enum(["pass", "fixed", "fail"]),
+  durationMs: z.number().int().min(0),
+  summary: z.string(),
+  outputTail: z.string(),
+  filesChanged: z.array(z.string()),
+});
+
 const checkoutStatusSchema = z.object({
   isRepo: z.boolean(),
   provider: z.enum(["github", "gitlab"]),
@@ -148,6 +163,7 @@ const checkoutStatusSchema = z.object({
     deletions: z.number().int().min(0),
   }),
   openCr: checkoutOpenCrSchema.nullable(),
+  hooks: z.array(hookDefinitionSchema),
 });
 
 const gitActionResultSchema = z.object({
@@ -160,6 +176,7 @@ const gitActionResultSchema = z.object({
     status: z.enum(["created", "skipped_no_changes", "skipped_not_requested"]),
     commitSha: z.string().optional(),
     subject: z.string().optional(),
+    hooks: z.array(hookResultSchema).optional(),
   }),
   push: z.object({
     status: z.enum(["pushed", "skipped_not_requested", "skipped_up_to_date"]),
@@ -280,6 +297,13 @@ export const uiContract = defineRpcContract({
     }),
     output: z.object({ status: checkoutStatusSchema.nullable() }),
   },
+  runGitHook: {
+    input: targetSchema.extend({
+      threadId: z.string().min(1).max(64),
+      hookId: z.string().min(1).max(200),
+    }),
+    output: z.object({ result: hookResultSchema }),
+  },
   runGitAction: {
     input: targetSchema.extend({
       threadId: z.string().min(1).max(64),
@@ -310,3 +334,5 @@ export type UiGitStackedAction = z.infer<typeof gitStackedActionSchema>;
 export type UiCheckoutFileChange = z.infer<typeof checkoutFileChangeSchema>;
 export type UiCheckoutStatus = z.infer<typeof checkoutStatusSchema>;
 export type UiGitActionResult = z.infer<typeof gitActionResultSchema>;
+export type UiHookDefinition = z.infer<typeof hookDefinitionSchema>;
+export type UiHookResult = z.infer<typeof hookResultSchema>;

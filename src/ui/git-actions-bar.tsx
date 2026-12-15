@@ -16,7 +16,9 @@ import type {
   UiContract,
   UiGitActionResult,
   UiGitStackedAction,
+  UiHookDefinition,
 } from "../../ui-contract.js";
+import { HookStrip, type HookViewState } from "./hook-strip.js";
 import {
   buildActionMenuItems,
   crTerms,
@@ -129,12 +131,19 @@ export function GitActionsBar(props: {
   onActionStarted?: () => void;
   onActionComplete: (result: UiGitActionResult) => void;
   onActionFailed?: (message: string) => void;
+  onStatusRefresh?: () => void;
 }) {
   const { threadId, selection, status, busy } = props;
   const rpc = useRpc<UiContract>();
   const terms = crTerms(status.provider);
+  const hooks = useMemo<readonly UiHookDefinition[]>(() => status.hooks ?? [], [status.hooks]);
+  const checkoutKey = `${threadId}|${selection.provider}|${selection.host ?? ""}|${selection.repository}`;
 
   const [running, setRunning] = useState<RunningActionState | null>(null);
+  const [hookRun, setHookRun] = useState<string | null>(null);
+  const [hookStates, setHookStates] = useState<Record<string, HookViewState>>({});
+  const [expandedHooks, setExpandedHooks] = useState<Record<string, boolean>>({});
+  const hookBusyRef = useRef(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const activeActionIdRef = useRef<string | null>(null);
 
@@ -163,18 +172,23 @@ export function GitActionsBar(props: {
   const [updateError, setUpdateError] = useState<string | null>(null);
   const updateDetailRequestId = useRef(0);
 
-  const isRunning = running !== null || busy;
+  const isRunning = running !== null || busy || hookRun !== null;
 
   useEffect(() => {
-    if (running === null) return;
+    setHookStates({});
+    setExpandedHooks({});
+  }, [checkoutKey]);
+
+  useEffect(() => {
+    if (running === null && hookRun === null) return;
     setNowMs(Date.now());
     const id = setInterval(() => setNowMs(Date.now()), 1_000);
     return () => clearInterval(id);
-  }, [running]);
+  }, [running, hookRun]);
 
   useRealtime("merge-requests-git-progress", (payload) => {
     if (payload === null || typeof payload !== "object") return;
-    const event = payload as { actionId?: unknown; label?: unknown };
+    const event = payload as { actionId?: unknown; label?: unknown; hook?: unknown };
     if (
       typeof event.actionId !== "string" ||
       event.actionId !== activeActionIdRef.current ||
@@ -184,6 +198,36 @@ export function GitActionsBar(props: {
     }
     const nextLabel = event.label;
     setRunning((prev) => (prev != null && prev.actionId === event.actionId ? { ...prev, label: nextLabel } : prev));
+    if (event.hook != null && typeof event.hook === "object") {
+      const raw = event.hook as {
+        hookId?: unknown;
+        status?: unknown;
+        durationMs?: unknown;
+        summary?: unknown;
+        outputTail?: unknown;
+        filesChanged?: unknown;
+      };
+      if (
+        typeof raw.hookId === "string" &&
+        (raw.status === "running" ||
+          raw.status === "pass" ||
+          raw.status === "fixed" ||
+          raw.status === "fail")
+      ) {
+        const hookId = raw.hookId;
+        const next: HookViewState = {
+          hookId,
+          status: raw.status,
+          ...(typeof raw.durationMs === "number" ? { durationMs: raw.durationMs } : {}),
+          ...(typeof raw.summary === "string" ? { summary: raw.summary } : {}),
+          ...(typeof raw.outputTail === "string" ? { outputTail: raw.outputTail } : {}),
+          ...(Array.isArray(raw.filesChanged)
+            ? { filesChanged: raw.filesChanged.filter((value): value is string => typeof value === "string") }
+            : {}),
+        };
+        setHookStates((prev) => ({ ...prev, [hookId]: next }));
+      }
+    }
   });
 
   const quickAction = useMemo(() => resolveQuickAction(status, isRunning), [status, isRunning]);
@@ -222,6 +266,14 @@ export function GitActionsBar(props: {
       label: initialProgressLabel(request.action, wantsFeatureBranch, status.provider),
       startedAtMs: Date.now(),
     });
+    const willCommit =
+      request.action === "commit" ||
+      request.action === "commit_push" ||
+      request.action === "commit_push_pr";
+    if (willCommit && hooks.length > 0) {
+      setHookStates({});
+      setExpandedHooks({});
+    }
     props.onActionStarted?.();
 
     try {
@@ -250,6 +302,13 @@ export function GitActionsBar(props: {
       });
 
       setExcludedFiles(new Set());
+      if (result.commit.hooks != null && result.commit.hooks.length > 0) {
+        const finalHooks: Record<string, HookViewState> = {};
+        for (const hookResult of result.commit.hooks) {
+          finalHooks[hookResult.hookId] = { ...hookResult };
+        }
+        setHookStates(finalHooks);
+      }
       props.onActionComplete(result);
       return true;
     } catch (cause) {
@@ -263,6 +322,63 @@ export function GitActionsBar(props: {
       }
       setRunning(null);
     }
+  };
+
+  const runHooks = async (list: readonly UiHookDefinition[]): Promise<void> => {
+    if (list.length === 0 || isRunning || hookBusyRef.current) return;
+    hookBusyRef.current = true;
+    try {
+      for (const hook of list) {
+        const startedAtMs = Date.now();
+        setHookRun(hook.id);
+        setExpandedHooks((prev) => {
+          if (!(hook.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[hook.id];
+          return next;
+        });
+        setHookStates((prev) => ({
+          ...prev,
+          [hook.id]: { hookId: hook.id, status: "running" },
+        }));
+        try {
+          const response = await rpc.call("runGitHook", {
+            ...targetOf(selection),
+            threadId,
+            hookId: hook.id,
+          });
+          setHookStates((prev) => ({
+            ...prev,
+            [hook.id]: { ...response.result },
+          }));
+        } catch (cause) {
+          const message = cause instanceof Error ? cause.message : String(cause);
+          setHookStates((prev) => ({
+            ...prev,
+            [hook.id]: {
+              hookId: hook.id,
+              status: "fail",
+              durationMs: Date.now() - startedAtMs,
+              summary: message,
+              outputTail: message,
+              filesChanged: [],
+            },
+          }));
+          toast.error(`${hook.name}: ${message}`);
+        }
+      }
+    } finally {
+      hookBusyRef.current = false;
+      setHookRun(null);
+      props.onStatusRefresh?.();
+    }
+  };
+
+  const toggleHookOutput = (hookId: string): void => {
+    setExpandedHooks((prev) => {
+      const current = prev[hookId] ?? hookStates[hookId]?.status === "fail";
+      return { ...prev, [hookId]: !current };
+    });
   };
 
   const openCustomizeDialog = () => {
@@ -399,7 +515,8 @@ export function GitActionsBar(props: {
 
   return (
     <>
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
+      <div className="flex flex-col gap-2 rounded-lg border border-border bg-card px-3 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
           <span className="inline-flex max-w-44 items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
             <Icon name="GitBranch" fallback="GitMerge" className="size-3 shrink-0 text-muted-foreground" aria-hidden />
@@ -529,6 +646,17 @@ export function GitActionsBar(props: {
             </DropdownMenu.Root>
           </div>
         )}
+        </div>
+        <HookStrip
+          hooks={hooks}
+          states={hookStates}
+          runningHookId={hookRun}
+          busy={isRunning}
+          expanded={expandedHooks}
+          onToggle={toggleHookOutput}
+          onRun={(hook) => void runHooks([hook])}
+          onRunAll={() => void runHooks(hooks)}
+        />
       </div>
 
       {/* Default-branch confirmation dialog */}

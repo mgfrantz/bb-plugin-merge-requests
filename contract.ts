@@ -6,7 +6,7 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-export const EXEC_TOOLS = ["gh", "glab", "git"] as const;
+export const EXEC_TOOLS = ["gh", "glab", "git", "pre-commit"] as const;
 export type ExecTool = (typeof EXEC_TOOLS)[number];
 
 /** Cap on child-process output; larger output fails the call instead of clipping. */
@@ -21,6 +21,24 @@ export const hostContract = defineRpcContract({
       .object({
         path: z.string().nullable(),
         version: z.string().nullable(),
+      })
+      .strict(),
+  },
+  /** Discover configured pre-commit hooks for the checkout at `cwd`. */
+  discoverHooks: {
+    experimental_retryable: true,
+    input: z.object({ cwd: z.string().min(1) }).strict(),
+    output: z
+      .object({
+        hooks: z.array(
+          z
+            .object({
+              id: z.string().min(1),
+              name: z.string().min(1),
+              source: z.enum(["pre-commit", "git-hook"]),
+            })
+            .strict(),
+        ),
       })
       .strict(),
   },

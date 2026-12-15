@@ -16,6 +16,12 @@ auto-merge so CI gates the merge, can delete the source branch, and takes
 GitLab, `mr update-branch` rebases the source branch; on GitHub, `mr revert`
 opens a revert pull request.
 
+The panel's git action bar also runs pre-commit hooks: `.pre-commit-config.yaml`
+hooks (via `pre-commit`) or a raw `.git/hooks/pre-commit` hook (via
+`git hook run`). Each hook can run alone or with `Run all` before committing;
+commits run the same hooks first, show per-hook status and output, restage
+formatter fixes, and stop before `git commit` when a hook fails.
+
 ## Agent tools
 
 The plugin registers `mr_list`, `mr_view`, `mr_create`, `mr_comment`,
