@@ -24,6 +24,34 @@ formatter fixes, and stop before `git commit` when a hook fails. Failed hook
 output can be copied or sent to the thread agent, and agents can pull recent
 successes and failures with `mr_hook_results`.
 
+## Projections
+
+The Merge Requests thread panel has a **Projections** surface beside
+**Changes**, reviewing structural changes with
+[Projections](https://github.com/githubnext/projections) using only Git and the
+`projections` CLI, so it works the same on GitHub and GitLab:
+
+- Initializes a missing repository in the host-agnostic `.projections/`
+  directory with a built-in `repository-map` starter, or asks the thread agent
+  to design repo-specific projections there (an existing `.github/projections/`
+  is also read).
+- Compares the merge-base of a base revision with the working tree—no commit
+  needed, including branch commits, uncommitted edits, and untracked files—or
+  extracts the current working tree.
+- Fills the pane with a removed/changed/added board (or entities/relationships
+  for the current tree), before/after fields, evidence files, and a detail pane
+  for notes and diffs.
+- Saves review notes anchored to projection targets in
+  `.projections/.bb/projections-annotations.json` (or beside an existing
+  `.github/projections/`).
+- Opens Git diffs for evidence files in bb's diff viewer.
+- Sends annotations with target labels, status, and evidence paths into the
+  thread as a structured agent prompt.
+
+The CLI is resolved on the checkout's host; set `projectionsCliPath` if the
+daemon's `PATH` misses it. Custom extractors need an explicit trust checkbox
+before they run.
+
 ## Agent tools
 
 The plugin registers `mr_list`, `mr_view`, `mr_create`, `mr_comment`,

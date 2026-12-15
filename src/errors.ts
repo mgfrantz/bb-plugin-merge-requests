@@ -6,7 +6,11 @@ export type MrErrorCode =
   | "not-found"
   | "unsupported"
   | "conflict"
-  | "failed";
+  | "failed"
+  | "projection-failed"
+  | "trust-required"
+  | "missing-cli"
+  | "invalid_value";
 
 export class MrError extends Error {
   readonly code: MrErrorCode;

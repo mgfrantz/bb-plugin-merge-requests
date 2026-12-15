@@ -3,6 +3,14 @@
 // imports the inferred types only, so no validation library ships to the web.
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import {
+  projectionAgentPromptKindSchema,
+  projectionAnnotationSchema,
+  projectionDiffSchema,
+  projectionFeedbackItemSchema,
+  projectionReviewSchema,
+  projectionWorkspaceSchema,
+} from "./src/projection-shared.js";
 
 const targetSchema = z
   .object({
@@ -332,6 +340,78 @@ export const uiContract = defineRpcContract({
     }),
     output: gitActionResultSchema,
   },
+  projectionsWorkspace: {
+    experimental_retryable: true,
+    input: z.object({ threadId: z.string().min(1).max(64) }).strict(),
+    output: z.object({ workspace: projectionWorkspaceSchema }),
+  },
+  projectionsSetup: {
+    input: z
+      .object({
+        threadId: z.string().min(1).max(64),
+        id: z.string().min(1).max(64),
+        title: z.string().min(1).max(200),
+      })
+      .strict(),
+    output: z.object({ workspace: projectionWorkspaceSchema }),
+  },
+  projectionsReview: {
+    input: z
+      .object({
+        threadId: z.string().min(1).max(64),
+        projectionId: z.string().min(1).max(200),
+        mode: z.enum(["changes", "current"]),
+        baseRef: z.string().max(200).optional(),
+        trust: z.boolean(),
+      })
+      .strict(),
+    output: z.object({ review: projectionReviewSchema }),
+  },
+  projectionsDiff: {
+    experimental_retryable: true,
+    input: z
+      .object({
+        threadId: z.string().min(1).max(64),
+        path: z.string().min(1).max(2000),
+        mode: z.enum(["changes", "current"]),
+        baseRef: z.string().max(200).optional(),
+      })
+      .strict(),
+    output: z.object({ diff: projectionDiffSchema }),
+  },
+  projectionsSaveAnnotations: {
+    input: z
+      .object({
+        threadId: z.string().min(1).max(64),
+        annotations: z.array(projectionAnnotationSchema).max(500),
+      })
+      .strict(),
+    output: z.object({
+      annotations: z.array(projectionAnnotationSchema),
+      annotationsFile: z.string(),
+    }),
+  },
+  projectionsAgentPrompt: {
+    input: z
+      .object({
+        threadId: z.string().min(1).max(64),
+        kind: projectionAgentPromptKindSchema,
+      })
+      .strict(),
+    output: z.object({ sent: z.boolean() }),
+  },
+  projectionsSendFeedback: {
+    input: z
+      .object({
+        threadId: z.string().min(1).max(64),
+        projectionId: z.string().min(1).max(200),
+        projectionTitle: z.string().min(1).max(500),
+        rangeLabel: z.string().min(1).max(500),
+        items: z.array(projectionFeedbackItemSchema).min(1).max(100),
+      })
+      .strict(),
+    output: z.object({ sent: z.boolean() }),
+  },
 });
 
 export type UiContract = typeof uiContract;
@@ -348,3 +428,9 @@ export type UiCheckoutStatus = z.infer<typeof checkoutStatusSchema>;
 export type UiGitActionResult = z.infer<typeof gitActionResultSchema>;
 export type UiHookDefinition = z.infer<typeof hookDefinitionSchema>;
 export type UiHookResult = z.infer<typeof hookResultSchema>;
+export type UiProjectionWorkspace = z.infer<typeof projectionWorkspaceSchema>;
+export type UiProjectionDefinition = UiProjectionWorkspace["definitions"][number];
+export type UiProjectionReview = z.infer<typeof projectionReviewSchema>;
+export type UiProjectionChange = UiProjectionReview["changes"][number];
+export type UiProjectionAnnotation = z.infer<typeof projectionAnnotationSchema>;
+export type UiProjectionDiff = z.infer<typeof projectionDiffSchema>;

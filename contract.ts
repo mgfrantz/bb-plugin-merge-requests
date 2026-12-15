@@ -5,8 +5,12 @@
 // subprocess goes through this contract to the daemon of the right host.
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import {
+  projectionAnnotationSchema,
+  projectionHostWorkspaceSchema,
+} from "./src/projection-shared.js";
 
-export const EXEC_TOOLS = ["gh", "glab", "git", "pre-commit", "uv"] as const;
+export const EXEC_TOOLS = ["gh", "glab", "git", "pre-commit", "uv", "projections"] as const;
 export type ExecTool = (typeof EXEC_TOOLS)[number];
 
 /** Cap on child-process output; larger output fails the call instead of clipping. */
@@ -49,6 +53,45 @@ export const hostContract = defineRpcContract({
             })
             .strict(),
         ),
+      })
+      .strict(),
+  },
+  /**
+   * Read the checkout's Projections definitions and saved annotations. Reads
+   * `.projections` and `.github/projections`, preferring `.projections` for
+   * plugin-owned annotations when both exist.
+   */
+  projectionsWorkspace: {
+    experimental_retryable: true,
+    input: z.object({ cwd: z.string().min(1) }).strict(),
+    output: projectionHostWorkspaceSchema,
+  },
+  /**
+   * Create the starter `.projections/<id>/projection.json` definition. Never
+   * overwrites an existing file.
+   */
+  projectionsSetup: {
+    input: z
+      .object({
+        cwd: z.string().min(1),
+        id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/),
+        title: z.string().min(1).max(200),
+      })
+      .strict(),
+    output: projectionHostWorkspaceSchema,
+  },
+  /** Persist the plugin's projection annotations in the active definition directory. */
+  projectionsSaveAnnotations: {
+    input: z
+      .object({
+        cwd: z.string().min(1),
+        annotations: z.array(projectionAnnotationSchema).max(500),
+      })
+      .strict(),
+    output: z
+      .object({
+        annotations: z.array(projectionAnnotationSchema),
+        annotationsFile: z.string(),
       })
       .strict(),
   },

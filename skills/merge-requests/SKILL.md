@@ -54,3 +54,19 @@ be sent into the conversation from the Merge Requests panel. Users can also
 type `#` in the chat composer to autocomplete pull/merge requests from the
 current repository; picked mentions resolve into agent-only context at send
 time.
+
+## Projections
+
+The Merge Requests thread panel also has a **Projections** surface beside
+**Changes**. It uses the [Projections](https://github.com/githubnext/projections)
+CLI and Git only, so it is host-agnostic. Definitions live under `.projections/`
+(existing `.github/projections/` directories are read too); review notes live
+in `.projections/.bb/projections-annotations.json`. Comparisons use the base
+merge-base against the working tree, so uncommitted and untracked changes show
+without creating a commit. When the user asks to set up projections in a
+repository with none, use `.projections` as the definition directory
+(`projections init <id> --definition-directory .projections`) and verify with
+`projections check`. The panel can send projection review notes into the
+thread as a prompt containing the projection, range, target, summary, evidence
+paths, and the user's feedback. Custom extractors run only when the user
+enables the panel's trust checkbox or explicitly authorizes `--trust`.

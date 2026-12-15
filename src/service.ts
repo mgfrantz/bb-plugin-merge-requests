@@ -1,7 +1,7 @@
 // The service layer: one entry point per operation for both the CLI and the
 // agent tools. It resolves the repo target, picks the provider, and refuses
 // operations the provider has not declared.
-import { HostRunner, resolveHostId } from "./exec.js";
+import { HostRunner, resolveHostId, type ToolPaths } from "./exec.js";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { HINT_GH_SETUP, HINT_GLAB_SETUP, MrError } from "./errors.js";
 import { GitHubProvider } from "./github.js";
@@ -106,7 +106,7 @@ export class MrService {
   constructor(
     private readonly bb: BbPluginApi,
     private readonly context: ServiceContext,
-    private readonly paths: Partial<Record<"gh" | "glab", string>> = {},
+    private readonly paths: ToolPaths = {},
   ) {
     this.hostIdPromise =
       context.hostId != null && context.hostId.length > 0

@@ -44,6 +44,26 @@ rebase, auto-merge, revert, request-changes; GitLab offers merge/squash,
 auto-merge (pipeline-based), and request-changes on GitLab 17.2+. Asking for
 something a host cannot do is a clean error, never a wrong action.
 
+## Projections
+
+Open a thread's side panel, then switch the Merge Requests panel to
+**Projections** to map structural changes without using the GitHub or GitLab
+APIs. It reads `.projections/` (or an existing `.github/projections/`), can
+write the built-in `repository-map` starter when a repository has none, and
+runs the [Projections](https://github.com/githubnext/projections) CLI against
+the merge-base of a base revision and the working tree.
+
+No commit is needed: unpublished work includes branch commits, uncommitted
+edits, and untracked files. The pane shows a removed/changed/added board (or
+entities/relationships for the current tree), before/after fields, evidence
+files, and a detail pane. Click a file to open its Git diff in bb's diff
+viewer, add notes anchored to the projection target, and send those notes into
+the thread as a structured prompt. Notes live in
+`.projections/.bb/projections-annotations.json` so they stay host-agnostic and
+travel with the checkout. A custom extractor runs only after enabling the
+trust checkbox. Set `projectionsCliPath` with `bb plugin config merge-requests`
+if the host's `PATH` does not include the CLI.
+
 ## Pre-commit hooks
 
 The git action bar discovers hooks from `.pre-commit-config.yaml` (through the
@@ -69,9 +89,11 @@ local hooks in `.pre-commit-config.yaml`.
      or a `GH_TOKEN` in the daemon environment.
    - GitLab: `glab` ([gitlab.com/gitlab-org/cli](https://gitlab.com/gitlab-org/cli))
      + `glab auth login` or a `GL_TOKEN`.
-2. Optional settings (`bb plugin config merge-requests`): explicit `gh`/`glab`
-   binary paths when the daemon's PATH misses them (the plugin also probes
-   `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, and `/snap/bin`).
+- Optional: the [`projections` CLI](https://github.com/githubnext/projections)
+  on the checkout's host for the Projections tab.
+- Optional settings (`bb plugin config merge-requests`): explicit `gh`/`glab`/
+  `projections` binary paths when the daemon's PATH misses them (the plugin
+  also probes `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, and `/snap/bin`).
 
 ## Building
 
