@@ -8,7 +8,7 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { EXEC_MAX_BYTES, hostContract, type ExecTool } from "./contract.js";
-import { parsePreCommitConfig } from "./src/hook-utils.js";
+import { parsePreCommitConfig, pyprojectDeclaresPreCommit } from "./src/hook-utils.js";
 
 /** Common install locations probed when the daemon PATH lacks the tool. */
 const SEARCH_PATHS: Record<ExecTool, readonly string[]> = {
@@ -22,6 +22,14 @@ const SEARCH_PATHS: Record<ExecTool, readonly string[]> = {
     "/usr/bin/pre-commit",
     "~/.local/bin/pre-commit",
     "~/.local/pipx/venvs/pre-commit/bin/pre-commit",
+  ],
+  uv: [
+    "uv",
+    "/opt/homebrew/bin/uv",
+    "/usr/local/bin/uv",
+    "/usr/bin/uv",
+    "~/.local/bin/uv",
+    "~/.cargo/bin/uv",
   ],
 };
 
@@ -136,6 +144,64 @@ async function resolveBinary(
   return null;
 }
 
+async function runGit(
+  cwd: string,
+  args: readonly string[],
+  signal: AbortSignal,
+): Promise<{ exitCode: number; stdout: string } | null> {
+  let git: ResolvedBinary | null;
+  try {
+    git = await resolveBinary("git", null, signal);
+  } catch {
+    return null;
+  }
+  if (git === null) return null;
+  try {
+    const result = await run(git.path, args, { cwd, timeoutMs: 10_000, signal });
+    const exitCode =
+      result.error === null
+        ? 0
+        : typeof result.error.code === "number"
+          ? result.error.code
+          : 1;
+    return { exitCode, stdout: result.stdout };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveCheckoutRoot(cwd: string, signal: AbortSignal): Promise<string> {
+  const rootResult = await runGit(cwd, ["rev-parse", "--show-toplevel"], signal);
+  return rootResult !== null && rootResult.exitCode === 0 && rootResult.stdout.trim().length > 0
+    ? rootResult.stdout.trim()
+    : cwd;
+}
+
+/** A uv-managed checkout whose pyproject declares pre-commit. */
+async function isUvManagedPreCommitProject(root: string): Promise<boolean> {
+  let pyproject: string;
+  try {
+    pyproject = await readFile(path.join(root, "pyproject.toml"), "utf8");
+  } catch {
+    return false;
+  }
+  if (!pyprojectDeclaresPreCommit(pyproject)) return false;
+  try {
+    const lock = await stat(path.join(root, "uv.lock"));
+    if (lock.isFile()) return true;
+  } catch {
+    // No lockfile.
+  }
+  if (/^\s*\[tool\.uv(?:[.\]\s]|$)/m.test(pyproject)) return true;
+  try {
+    const venvConfig = await readFile(path.join(root, ".venv", "pyvenv.cfg"), "utf8");
+    if (/^\s*uv\s*=/m.test(venvConfig)) return true;
+  } catch {
+    // No local uv venv.
+  }
+  return false;
+}
+
 export default experimental_defineHostEntry({
   contract: hostContract,
   handlers: {
@@ -146,35 +212,14 @@ export default experimental_defineHostEntry({
         : { path: resolved.path, version: resolved.version };
     },
 
-    discoverHooks: async (input, context) => {
-      const git = await resolveBinary("git", null, context.signal);
-      const runGit = async (
-        args: readonly string[],
-      ): Promise<{ exitCode: number; stdout: string } | null> => {
-        if (git === null) return null;
-        try {
-          const result = await run(git.path, args, {
-            cwd: input.cwd,
-            timeoutMs: 10_000,
-            signal: context.signal,
-          });
-          const exitCode =
-            result.error === null
-              ? 0
-              : typeof result.error.code === "number"
-                ? result.error.code
-                : 1;
-          return { exitCode, stdout: result.stdout };
-        } catch {
-          return null;
-        }
-      };
+    resolvePreCommit: async (input, context) => {
+      const root = await resolveCheckoutRoot(input.cwd, context.signal);
+      const runner: "host" | "uv" = (await isUvManagedPreCommitProject(root)) ? "uv" : "host";
+      return { runner };
+    },
 
-      const rootResult = await runGit(["rev-parse", "--show-toplevel"]);
-      const root =
-        rootResult !== null && rootResult.exitCode === 0 && rootResult.stdout.trim().length > 0
-          ? rootResult.stdout.trim()
-          : input.cwd;
+    discoverHooks: async (input, context) => {
+      const root = await resolveCheckoutRoot(input.cwd, context.signal);
 
       for (const filename of [".pre-commit-config.yaml", ".pre-commit-config.yml"]) {
         try {
@@ -186,7 +231,11 @@ export default experimental_defineHostEntry({
         }
       }
 
-      const hooksPathResult = await runGit(["rev-parse", "--git-path", "hooks"]);
+      const hooksPathResult = await runGit(
+        input.cwd,
+        ["rev-parse", "--git-path", "hooks"],
+        context.signal,
+      );
       if (hooksPathResult !== null && hooksPathResult.exitCode === 0) {
         const raw = hooksPathResult.stdout.trim();
         if (raw.length > 0) {

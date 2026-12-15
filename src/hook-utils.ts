@@ -118,6 +118,22 @@ export function parsePreCommitConfig(text: string): HookDefinition[] {
   return hooks;
 }
 
+/**
+ * Whether a pyproject.toml declares pre-commit as a dependency (project,
+ * optional, dependency-group, or uv dev-dependencies). Ignores comments and
+ * similarly named packages such as pre-commit-hooks.
+ */
+export function pyprojectDeclaresPreCommit(text: string): boolean {
+  for (const rawLine of text.replace(/\r\n?/g, "\n").split("\n")) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
+    const commentIndex = trimmed.search(/\s#/);
+    const code = commentIndex >= 0 ? trimmed.slice(0, commentIndex) : trimmed;
+    if (/["']pre-commit(?:[\s"'<>=!~[;,@]|$)/.test(code)) return true;
+  }
+  return false;
+}
+
 export function summarizeHookOutput(status: HookRunStatus, output: string): string {
   const lines = output
     .split("\n")

@@ -27,8 +27,8 @@ outside it. Every command accepts `--json`.
 - `bb mr revert` — open a revert PR (GitHub only in v1).
 
 Agent tools (`mr_list`, `mr_view`, `mr_create`, `mr_comment`, `mr_review`,
-`mr_merge`, `mr_tag`) do the same from a thread without a shell. The bundled
-`merge-requests` skill teaches agents the workflow.
+`mr_merge`, `mr_tag`, `mr_hook_results`) do the same from a thread without a
+shell. The bundled `merge-requests` skill teaches agents the workflow.
 
 ## How it runs
 
@@ -48,14 +48,19 @@ something a host cannot do is a clean error, never a wrong action.
 
 The git action bar discovers hooks from `.pre-commit-config.yaml` (through the
 `pre-commit` CLI, e.g. `pipx install pre-commit`) or falls back to
-`.git/hooks/pre-commit` (through `git hook run pre-commit`). Each hook has its
-own run control, and `Run all` runs them in order against the checkout's
+`.git/hooks/pre-commit` (through `git hook run pre-commit`). In a uv project
+whose `pyproject.toml` declares pre-commit, hooks run through `uv run --offline
+--no-sync pre-commit` instead of the host's `pre-commit` binary. Each hook has
+its own run control, and `Run all` runs them in order against the checkout's
 changed files. Committing runs every discovered hook first, shows each hook's
-status and output tail as it finishes, and blocks the commit on failure. Hooks
+status and output tail as it finishes (with copy and, on failure, "Send to
+agent" buttons), and blocks the commit on failure. Hook results are kept per
+thread so agents can pull successes and failures with `mr_hook_results`; "Send
+to agent" also posts the failure output into the thread conversation. Hooks
 that rewrite files are restaged before the commit, and git's duplicate hook run
-is skipped. This checkout defines `lint` (`npm run lint`, oxlint) and
-`typecheck` (`npm run typecheck`, `tsc --noEmit`) local hooks in
-`.pre-commit-config.yaml`.
+is skipped. This checkout defines `lint`
+(`npm run lint`, oxlint) and `typecheck` (`npm run typecheck`, `tsc --noEmit`)
+local hooks in `.pre-commit-config.yaml`.
 
 ## Setup
 

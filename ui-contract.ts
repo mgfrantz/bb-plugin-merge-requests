@@ -304,6 +304,18 @@ export const uiContract = defineRpcContract({
     }),
     output: z.object({ result: hookResultSchema }),
   },
+  sendHookToAgent: {
+    input: targetSchema.extend({
+      threadId: z.string().min(1).max(64),
+      hookId: z.string().min(1).max(200),
+      hookName: z.string().min(1).max(200),
+      status: z.enum(["pass", "fixed", "fail"]),
+      durationMs: z.number().int().min(0),
+      summary: z.string().max(1000),
+      outputTail: z.string().max(20_000),
+    }),
+    output: z.object({ sent: z.boolean() }),
+  },
   runGitAction: {
     input: targetSchema.extend({
       threadId: z.string().min(1).max(64),
