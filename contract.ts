@@ -6,7 +6,7 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-export const EXEC_TOOLS = ["gh", "glab", "git", "pre-commit"] as const;
+export const EXEC_TOOLS = ["gh", "glab", "git", "pre-commit", "uv"] as const;
 export type ExecTool = (typeof EXEC_TOOLS)[number];
 
 /** Cap on child-process output; larger output fails the call instead of clipping. */
@@ -23,6 +23,16 @@ export const hostContract = defineRpcContract({
         version: z.string().nullable(),
       })
       .strict(),
+  },
+  /**
+   * Pick how to launch pre-commit for the checkout at `cwd`: through `uv run`
+   * when the checkout is a uv project that declares pre-commit, else through
+   * the host's pre-commit binary.
+   */
+  resolvePreCommit: {
+    experimental_retryable: true,
+    input: z.object({ cwd: z.string().min(1) }).strict(),
+    output: z.object({ runner: z.enum(["host", "uv"]) }).strict(),
   },
   /** Discover configured pre-commit hooks for the checkout at `cwd`. */
   discoverHooks: {

@@ -48,14 +48,16 @@ something a host cannot do is a clean error, never a wrong action.
 
 The git action bar discovers hooks from `.pre-commit-config.yaml` (through the
 `pre-commit` CLI, e.g. `pipx install pre-commit`) or falls back to
-`.git/hooks/pre-commit` (through `git hook run pre-commit`). Each hook has its
-own run control, and `Run all` runs them in order against the checkout's
+`.git/hooks/pre-commit` (through `git hook run pre-commit`). In a uv project
+whose `pyproject.toml` declares pre-commit, hooks run through `uv run --offline
+--no-sync pre-commit` instead of the host's `pre-commit` binary. Each hook has
+its own run control, and `Run all` runs them in order against the checkout's
 changed files. Committing runs every discovered hook first, shows each hook's
-status and output tail as it finishes, and blocks the commit on failure. Hooks
-that rewrite files are restaged before the commit, and git's duplicate hook run
-is skipped. This checkout defines `lint` (`npm run lint`, oxlint) and
-`typecheck` (`npm run typecheck`, `tsc --noEmit`) local hooks in
-`.pre-commit-config.yaml`.
+status and output tail as it finishes (with a copy button for the output), and
+blocks the commit on failure. Hooks that rewrite files are restaged before the
+commit, and git's duplicate hook run is skipped. This checkout defines `lint`
+(`npm run lint`, oxlint) and `typecheck` (`npm run typecheck`, `tsc --noEmit`)
+local hooks in `.pre-commit-config.yaml`.
 
 ## Setup
 

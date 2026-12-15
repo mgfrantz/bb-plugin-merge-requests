@@ -134,6 +134,7 @@ export {
 export {
   combineHookOutput,
   parsePreCommitConfig,
+  pyprojectDeclaresPreCommit,
   stripAnsi,
   summarizeHookOutput,
   tailOutput,

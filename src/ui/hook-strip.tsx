@@ -1,5 +1,6 @@
 // Compact pre-commit hook strip for the git action bar: status per hook, a
 // per-hook run button, a run-all button, and expandable output tails.
+import { useEffect, useRef, useState } from "react";
 import { experimental_Icon as Icon } from "@get-bb/plugin-sdk/app";
 import type { UiHookDefinition, UiHookResult } from "../../ui-contract.js";
 
@@ -31,6 +32,33 @@ function chipClass(state: HookViewState | undefined, running: boolean): string {
     return "border-destructive/35 bg-destructive/10 text-destructive";
   }
   return "border-border bg-background text-muted-foreground hover:bg-accent hover:text-accent-foreground";
+}
+
+function CopyOutputButton(props: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timerRef.current), []);
+  const copy = async (): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(props.text);
+      setCopied(true);
+      clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setCopied(false);
+    }
+  };
+  return (
+    <button
+      type="button"
+      title="Copy output"
+      aria-label="Copy hook output"
+      onClick={() => void copy()}
+      className="shrink-0 underline decoration-border underline-offset-2 hover:text-foreground"
+    >
+      {copied ? "Copied" : "Copy"}
+    </button>
+  );
 }
 
 function HookStatusIcon(props: { state: HookViewState | undefined; running: boolean }) {
@@ -137,13 +165,16 @@ export function HookStrip(props: {
                 <span className="font-medium text-foreground">{hook.name}</span>
                 {state.summary != null && state.summary.length > 0 ? ` · ${state.summary}` : ""}
               </span>
-              <button
-                type="button"
-                className="shrink-0 underline decoration-border underline-offset-2 hover:text-foreground"
-                onClick={() => props.onToggle(hook.id)}
-              >
-                Hide
-              </button>
+              <div className="flex shrink-0 items-center gap-2">
+                <CopyOutputButton text={output} />
+                <button
+                  type="button"
+                  className="shrink-0 underline decoration-border underline-offset-2 hover:text-foreground"
+                  onClick={() => props.onToggle(hook.id)}
+                >
+                  Hide
+                </button>
+              </div>
             </div>
             <pre className="max-h-40 overflow-auto border-t border-border bg-background px-2 py-1.5 font-mono text-[10px] leading-relaxed whitespace-pre-wrap text-foreground">
               {output}

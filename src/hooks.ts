@@ -51,12 +51,21 @@ export async function runHook(
           args.push("--files", ...options.filePaths);
         }
       }
-      result = await runner.run({
-        tool: "pre-commit",
-        args,
-        cwd,
-        timeoutMs: HOOK_TIMEOUT_MS,
-      });
+      const preCommitRunner = await runner.resolvePreCommit(cwd);
+      result =
+        preCommitRunner === "uv"
+          ? await runner.run({
+              tool: "uv",
+              args: ["run", "--offline", "--no-sync", "pre-commit", ...args],
+              cwd,
+              timeoutMs: HOOK_TIMEOUT_MS,
+            })
+          : await runner.run({
+              tool: "pre-commit",
+              args,
+              cwd,
+              timeoutMs: HOOK_TIMEOUT_MS,
+            });
     } else {
       result = await runner.run({
         tool: "git",

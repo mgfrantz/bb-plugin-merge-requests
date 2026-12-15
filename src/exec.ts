@@ -105,6 +105,18 @@ export class HostRunner {
     return result.hooks;
   }
 
+  /** Resolve per-checkout pre-commit invocation; fall back to host lookup. */
+  async resolvePreCommit(cwd: string): Promise<"host" | "uv"> {
+    try {
+      const result = await this.bb.hosts.experimental_client({
+        contract: hostContract,
+      }).call("resolvePreCommit", { cwd }, { hostId: this.hostId, timeoutMs: 15_000 });
+      return result.runner;
+    } catch {
+      return "host";
+    }
+  }
+
   /** Run a tool that answers with JSON on stdout; the caller owns failure mapping. */
   async runJson<T>(input: RunInput): Promise<T> {
     const result = await this.run(input);
