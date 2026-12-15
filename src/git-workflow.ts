@@ -16,11 +16,33 @@ import {
   draftTextFromChat,
 } from "./chat-draft.js";
 import type { HostRunner } from "./exec.js";
+import type { HookDefinition, HookRunResult } from "./hook-utils.js";
+import { discoverCheckoutHooks, runHook } from "./hooks.js";
 import type { CheckoutContext, MrService } from "./service.js";
 import type { CrSummary, ProviderKind } from "./types.js";
 
 const MAX_STATUS_FILES = 200;
 const GIT_NON_INTERACTIVE_ENV = { GIT_TERMINAL_PROMPT: "0" };
+
+export type GitProgressPhase = "branch" | "commit" | "push" | "pr" | "hook";
+
+export interface HookProgressPayload {
+  readonly hookId: string;
+  readonly name: string;
+  readonly status: "running" | HookRunResult["status"];
+  readonly durationMs?: number;
+  readonly summary?: string;
+  readonly outputTail?: string;
+  readonly filesChanged?: readonly string[];
+}
+
+type GitProgressEmitter = (phase: GitProgressPhase, label: string, hook?: HookProgressPayload) => void;
+
+function hookProgressLabel(hook: HookDefinition, result: HookRunResult): string {
+  if (result.status === "pass") return `${hook.name} passed`;
+  if (result.status === "fixed") return `${hook.name} modified files`;
+  return `${hook.name} failed`;
+}
 
 export type FileStatusCode = UiCheckoutFileChange["status"];
 
@@ -618,12 +640,14 @@ export async function readCheckoutStatus(
     }
   }
 
+  const hooks = await discoverCheckoutHooks(runner, checkout.cwd);
   return {
     ...local,
     provider: checkout.target.provider,
     host: checkout.target.host,
     repository: checkout.target.repository,
     openCr,
+    hooks,
   };
 }
 
@@ -646,12 +670,31 @@ async function hasInProgressGitOperation(runner: HostRunner, cwd: string): Promi
   return false;
 }
 
+async function restageAfterHook(
+  runner: HostRunner,
+  cwd: string,
+  filePaths: readonly string[] | undefined,
+): Promise<void> {
+  const args =
+    filePaths != null && filePaths.length > 0
+      ? ["add", "-A", "--", ...filePaths]
+      : ["add", "-A"];
+  const result = await runner.run({ tool: "git", args, cwd });
+  if (result.exitCode !== 0) {
+    throw new MrError(
+      `Failed to restage files modified by a hook: ${result.stderr.trim() || result.stdout.trim() || "unknown error"}`,
+      "failed",
+    );
+  }
+}
+
 async function commitViaDirectGit(
   runner: HostRunner,
   checkout: CheckoutContext,
   status: LocalCheckoutSnapshot,
   input: RunGitActionInput,
-  emitProgress: (phase: "commit", label: string) => void,
+  hooks: readonly HookDefinition[],
+  emitProgress: GitProgressEmitter,
   draftedMessage: string | null = null,
 ): Promise<UiGitActionResult["commit"]> {
   const unmerged = await runner.run({
@@ -710,6 +753,32 @@ async function commitViaDirectGit(
     }
   }
 
+  let hookResults: HookRunResult[] | undefined;
+  if (hooks.length > 0) {
+    hookResults = [];
+    for (const hook of hooks) {
+      emitProgress("hook", `Running ${hook.name}...`, {
+        hookId: hook.id,
+        name: hook.name,
+        status: "running",
+      });
+      const result = await runHook(runner, checkout.cwd, hook);
+      hookResults.push(result);
+      emitProgress("hook", hookProgressLabel(hook, result), {
+        ...result,
+        name: hook.name,
+      });
+      if (result.status === "fixed") {
+        await restageAfterHook(runner, checkout.cwd, input.filePaths);
+      }
+    }
+    const failed = hookResults.filter((result) => result.status === "fail");
+    if (failed.length > 0) {
+      const names = failed.map((result) => result.hookId).join(", ");
+      throw new MrError(`Pre-commit hook failed: ${names}`, "failed");
+    }
+  }
+
   emitProgress("commit", "Committing...");
   const custom = parseCustomCommitMessage(input.commitMessage ?? "");
   const message =
@@ -719,7 +788,7 @@ async function commitViaDirectGit(
 
   const commitRes = await runner.run({
     tool: "git",
-    args: ["commit", "-F", "-"],
+    args: ["commit", ...(hookResults != null ? ["--no-verify"] : []), "-F", "-"],
     cwd: checkout.cwd,
     stdin: message,
     env: GIT_NON_INTERACTIVE_ENV,
@@ -744,6 +813,7 @@ async function commitViaDirectGit(
       subjRes.exitCode === 0 && subjRes.stdout.trim().length > 0
         ? subjRes.stdout.trim()
         : message.split("\n")[0],
+    ...(hookResults != null ? { hooks: hookResults } : {}),
   };
 }
 
@@ -753,7 +823,8 @@ async function runCommitStep(
   checkout: CheckoutContext,
   status: LocalCheckoutSnapshot,
   input: RunGitActionInput,
-  emitProgress: (phase: "commit", label: string) => void,
+  hooks: readonly HookDefinition[],
+  emitProgress: GitProgressEmitter,
 ): Promise<UiGitActionResult["commit"]> {
   if (!status.hasWorkingTreeChanges) {
     return { status: "skipped_no_changes" };
@@ -766,6 +837,7 @@ async function runCommitStep(
     checkout.environmentId != null &&
     custom === null &&
     !hasPartialFiles &&
+    hooks.length === 0 &&
     typeof bb.sdk.environments?.commit === "function";
 
   if (canUseNativeCommit && checkout.environmentId != null) {
@@ -794,7 +866,15 @@ async function runCommitStep(
       files: status.workingTree.files.map((file) => file.path),
     }),
   );
-  return await commitViaDirectGit(runner, checkout, status, input, emitProgress, draftedMessage);
+  return await commitViaDirectGit(
+    runner,
+    checkout,
+    status,
+    input,
+    hooks,
+    emitProgress,
+    draftedMessage,
+  );
 }
 
 async function pushCurrentBranch(
@@ -920,15 +1000,17 @@ export async function runStackedGitAction(
 ): Promise<UiGitActionResult> {
   const runner = service.runnerForHost(checkout.hostId);
   const terms = crTermsFor(checkout.target.provider);
-  const emitProgress = (phase: "branch" | "commit" | "push" | "pr", label: string) => {
+  const emitProgress: GitProgressEmitter = (phase, label, hook) => {
     if (input.actionId == null || input.actionId.length === 0) return;
     bb.realtime.publish("merge-requests-git-progress", {
       actionId: input.actionId,
       threadId: input.threadId,
       phase,
       label,
+      ...(hook != null ? { hook } : {}),
     });
   };
+  const hooks = await discoverCheckoutHooks(runner, checkout.cwd);
 
   const initial = await readLocalStatus(runner, checkout.cwd, { includeNumstat: false });
   if (initial === null) {
@@ -1040,7 +1122,7 @@ export async function runStackedGitAction(
     }
 
     try {
-      commitStep = await runCommitStep(bb, runner, checkout, initial, input, emitProgress);
+      commitStep = await runCommitStep(bb, runner, checkout, initial, input, hooks, emitProgress);
     } catch (error) {
       // Best-effort rollback of the empty feature branch if no commit landed.
       const currentHeadRes = await runner.run({
@@ -1084,7 +1166,7 @@ export async function runStackedGitAction(
 
     branchStep = { status: "created", name: branchName };
   } else if (wantsCommit) {
-    commitStep = await runCommitStep(bb, runner, checkout, initial, input, emitProgress);
+    commitStep = await runCommitStep(bb, runner, checkout, initial, input, hooks, emitProgress);
   }
 
   const afterCommit = await readLocalStatus(runner, checkout.cwd, { includeNumstat: false });

@@ -9,7 +9,8 @@ import { z } from "zod";
 import { detailText, resultText, statusText, summariesText } from "./src/format.js";
 import { MrError } from "./src/errors.js";
 import { resolveHostId } from "./src/exec.js";
-import { readCheckoutStatus, runStackedGitAction } from "./src/git-workflow.js";
+import { readCheckoutStatus, readLocalStatus, runStackedGitAction } from "./src/git-workflow.js";
+import { discoverCheckoutHooks, runHook } from "./src/hooks.js";
 import { MrMentionProvider } from "./src/mentions.js";
 import { RepoHistoryStore } from "./src/repo-history.js";
 import { MrService } from "./src/service.js";
@@ -27,8 +28,6 @@ const REPO_OPTIONS: RepoOptions = {
   gitlab: { type: "string", description: "GitLab project as group/project or a full URL" },
   host: { type: "string", description: "Host override for self-hosted instances (with --github or --gitlab)" },
 };
-
-type RepoOptionName = keyof RepoOptions;
 
 function withRepoOptions<const T extends Record<string, unknown>>(options: T): T & RepoOptions {
   return { ...REPO_OPTIONS, ...options };
@@ -132,6 +131,13 @@ export {
   sanitizeFeatureBranchName,
   summarizeGitActionResult,
 } from "./src/git-workflow.js";
+export {
+  combineHookOutput,
+  parsePreCommitConfig,
+  stripAnsi,
+  summarizeHookOutput,
+  tailOutput,
+} from "./src/hook-utils.js";
 
 export default async function plugin(bb: BbPluginApi) {
   bb.log.info("loaded");
@@ -1116,6 +1122,38 @@ export default async function plugin(bb: BbPluginApi) {
       });
       if (checkout === null) return { status: null };
       return { status: await readCheckoutStatus(service, checkout) };
+    },
+    runGitHook: async (input) => {
+      const service = makeService(bb, { threadId: input.threadId, cwd: null, paths: await cliPaths() });
+      const checkout = await service.resolveCheckoutContext({
+        github: input.github,
+        gitlab: input.gitlab,
+        host: input.host,
+      });
+      if (checkout === null) {
+        throw new MrError(
+          "Could not find a git checkout matching this repository in the thread.",
+          "not-found",
+        );
+      }
+      const runner = service.runnerForHost(checkout.hostId);
+      const hooks = await discoverCheckoutHooks(runner, checkout.cwd);
+      const hook = hooks.find((candidate) => candidate.id === input.hookId);
+      if (hook == null) {
+        throw new MrError(
+          `No pre-commit hook named "${input.hookId}" is configured for this checkout.`,
+          "not-found",
+        );
+      }
+      const local = await readLocalStatus(runner, checkout.cwd, { includeNumstat: false });
+      const filePaths = local?.workingTree.files.map((file) => file.path) ?? [];
+      const result = await runHook(
+        runner,
+        checkout.cwd,
+        hook,
+        filePaths.length > 0 ? { filePaths } : { allFiles: true },
+      );
+      return { result };
     },
     runGitAction: async (input) => {
       const service = makeService(bb, { threadId: input.threadId, cwd: null, paths: await cliPaths() });

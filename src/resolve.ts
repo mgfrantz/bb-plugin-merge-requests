@@ -1,7 +1,6 @@
 // Repo target resolution: an explicit flag wins, otherwise the current
 // checkout's git remote names the host and repository.
 import { HINT_GH_SETUP, HINT_GLAB_SETUP, MrError } from "./errors.js";
-import type { RunResult } from "./exec.js";
 import type { RepoTarget, ProviderKind } from "./types.js";
 
 export interface TargetInput {

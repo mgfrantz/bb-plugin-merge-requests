@@ -164,11 +164,11 @@ export class MrService {
     return resolved;
   }
 
-  private async github(target: RepoTarget): Promise<GitHubProvider> {
+  private async github(_target: RepoTarget): Promise<GitHubProvider> {
     return new GitHubProvider(await this.runner(), this.context.cwd ?? undefined);
   }
 
-  private async gitlab(target: RepoTarget): Promise<GitLabProvider> {
+  private async gitlab(_target: RepoTarget): Promise<GitLabProvider> {
     return new GitLabProvider(await this.runner(), this.context.cwd ?? undefined);
   }
 
@@ -707,10 +707,6 @@ export class MrService {
     return results;
   }
 }
-
-const GITHUB_CAPS: ProviderCapabilities = GITHUB_CAPABILITIES;
-
-const GITLAB_CAPS: ProviderCapabilities = GITLAB_CAPABILITIES;
 
 /** `gh auth status` parsing: "Logged in to github.com account user". */
 export const GitHubAuth = {

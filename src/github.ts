@@ -162,7 +162,7 @@ function toMentionCandidate(repository: string, raw: Raw): CrMentionCandidate {
 }
 
 function toSummary(repository: string, raw: Raw): CrSummary {
-  const { checks, state: checksState } = toChecks(raw.statusCheckRollup);
+  const { state: checksState } = toChecks(raw.statusCheckRollup);
   const autoMerge = raw.autoMergeRequest;
   const iso = (value: unknown): string | null => {
     // gh returns ISO instants; keep them as given.

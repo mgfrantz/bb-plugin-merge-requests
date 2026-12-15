@@ -1,0 +1,314 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import plugin, {
+  combineHookOutput,
+  parsePreCommitConfig,
+  stripAnsi,
+  summarizeHookOutput,
+  tailOutput,
+} from "../dist/server.js";
+
+test("parsePreCommitConfig extracts hook ids and display names with comments and quoting", () => {
+  const config = `
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.6.0
+    hooks:
+      - id: ruff-format
+        name: "Format Python"
+        entry: ruff format
+      - id: ruff
+        # leading comment
+        name: Ruff lint # inline comment
+  - repo: local
+    hooks:
+      - id: 'type-check'
+        name: Type check
+        pass_filenames: false
+      - id: ruff
+        name: Duplicate ignored
+  - repo: meta
+    hooks:
+      - id: check-hooks-apply
+`;
+  assert.deepEqual(parsePreCommitConfig(config), [
+    { id: "ruff-format", name: "Format Python", source: "pre-commit" },
+    { id: "ruff", name: "Ruff lint", source: "pre-commit" },
+    { id: "type-check", name: "Type check", source: "pre-commit" },
+    { id: "check-hooks-apply", name: "check-hooks-apply", source: "pre-commit" },
+  ]);
+  assert.deepEqual(parsePreCommitConfig("repos: []\n"), []);
+});
+
+test("hook output helpers strip ANSI, tail, combine, and summarize statuses", () => {
+  assert.equal(stripAnsi("\u001b[31merror\u001b[0m plain"), "error plain");
+  assert.equal(combineHookOutput("out", "err"), "out\nerr");
+  assert.equal(combineHookOutput("same", "same"), "same");
+  assert.equal(tailOutput("abcdef", 4), "…\nef");
+  assert.equal(
+    summarizeHookOutput("pass", "ruff check...........................................................Passed"),
+    "passed",
+  );
+  assert.equal(
+    summarizeHookOutput("pass", "ruff format..................................(no files to check)Skipped"),
+    "skipped",
+  );
+  assert.equal(summarizeHookOutput("fixed", "anything"), "files modified");
+  assert.equal(
+    summarizeHookOutput(
+      "fail",
+      "lint.................................................................Failed\n- hook id: lint\n- exit code: 1\nsrc/app.ts:3: missing semicolon",
+    ),
+    "src/app.ts:3: missing semicolon",
+  );
+});
+
+function makeHookHost({ hooks, onPreCommit, rawHookResult = null }) {
+  const execCalls = [];
+  const state = { committed: false };
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "merge-requests",
+    sdk: {
+      system: { config: async () => ({ primaryHostId: "host_1" }) },
+      threads: {
+        get: async ({ threadId }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: "proj_gh",
+            environmentId: "env_gh",
+            title: "Hook test",
+          }),
+      },
+      environments: {
+        get: async () => ({ id: "env_gh", hostId: "host_1", path: "/repos/widget" }),
+      },
+      plugins: { callRpc: async () => ({ ok: true }) },
+    },
+    experimental_callHostRpc: async ({ method, input }) => {
+      if (method === "discoverHooks") return { hooks };
+      execCalls.push(input);
+      if (input.tool === "pre-commit") return onPreCommit(input, state);
+      if (input.tool === "git" && input.args[0] === "remote" && input.args[1] === "get-url") {
+        return { exitCode: 0, stdout: "https://github.com/acme/widget.git\n", stderr: "" };
+      }
+      if (input.tool === "git" && input.args.includes("--porcelain=v2")) {
+        return {
+          exitCode: 0,
+          stdout: [
+            "# branch.oid abc",
+            "# branch.head feat/hooks",
+            "1 .M N... 100644 100644 100644 a b a.ts",
+            "",
+          ].join("\0"),
+          stderr: "",
+        };
+      }
+      if (input.tool === "git" && input.args[0] === "remote") {
+        return { exitCode: 0, stdout: "origin\n", stderr: "" };
+      }
+      if (input.tool === "git" && input.args[0] === "symbolic-ref") {
+        return { exitCode: 0, stdout: "refs/remotes/origin/main\n", stderr: "" };
+      }
+      if (input.tool === "git" && input.args[0] === "rev-list") {
+        return { exitCode: 0, stdout: "0\n", stderr: "" };
+      }
+      if (input.tool === "git" && input.args[0] === "rev-parse" && input.args[1] === "--verify") {
+        const ref = input.args[input.args.length - 1];
+        return ref === "HEAD"
+          ? { exitCode: 0, stdout: "abc\n", stderr: "" }
+          : { exitCode: 1, stdout: "", stderr: "" };
+      }
+      if (input.tool === "git" && input.args[0] === "rev-parse" && input.args[1] === "HEAD") {
+        return { exitCode: 0, stdout: "bbb444555666\n", stderr: "" };
+      }
+      if (input.tool === "git" && input.args[0] === "diff" && input.args.includes("--diff-filter=U")) {
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (input.tool === "git" && input.args[0] === "diff" && input.args.includes("--cached")) {
+        return { exitCode: 1, stdout: "", stderr: "" };
+      }
+      if (input.tool === "git" && input.args[0] === "diff" && input.args[1] === "--numstat") {
+        return { exitCode: 0, stdout: "1\t0\ta.ts\0", stderr: "" };
+      }
+      if (
+        input.tool === "git" &&
+        (input.args[0] === "reset" || input.args[0] === "add")
+      ) {
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (input.tool === "git" && input.args[0] === "commit") {
+        state.committed = true;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (input.tool === "git" && input.args[0] === "log") {
+        return { exitCode: 0, stdout: "Hook-gated commit\n", stderr: "" };
+      }
+      if (input.tool === "git" && input.args[0] === "hook" && input.args[1] === "run") {
+        return rawHookResult ?? { exitCode: 0, stdout: "raw hook ok\n", stderr: "" };
+      }
+      throw new Error(`Unexpected exec: ${JSON.stringify(input)}`);
+    },
+  });
+  return { bb, harness, execCalls, state };
+}
+
+test("checkoutStatus exposes discovered hooks and runGitHook runs one hook on changed files", async () => {
+  const hookList = [
+    { id: "lint", name: "Lint", source: "pre-commit" },
+    { id: "test", name: "Tests", source: "pre-commit" },
+  ];
+  const preCommitCalls = [];
+  const { bb, harness } = makeHookHost({
+    hooks: hookList,
+    onPreCommit: (input) => {
+      preCommitCalls.push(input);
+      return { exitCode: 1, stdout: "lint................................................................Failed\n- hook id: lint\n- exit code: 1\nsrc/a.ts:1: bad\n", stderr: "" };
+    },
+  });
+  await plugin(bb);
+
+  const statusRes = await harness.behavior.callRpc("checkoutStatus", {
+    threadId: "thr_1",
+    github: "acme/widget",
+  });
+  assert.deepEqual(statusRes.status?.hooks, hookList);
+
+  const hookRes = await harness.behavior.callRpc("runGitHook", {
+    threadId: "thr_1",
+    github: "acme/widget",
+    hookId: "lint",
+  });
+  assert.equal(hookRes.result.hookId, "lint");
+  assert.equal(hookRes.result.status, "fail");
+  assert.match(hookRes.result.summary, /bad/);
+  assert.match(hookRes.result.outputTail, /src\/a\.ts:1: bad/);
+  assert.deepEqual(preCommitCalls[0].args, ["run", "lint", "--files", "a.ts"]);
+
+  await assert.rejects(
+    () =>
+      harness.behavior.callRpc("runGitHook", {
+        threadId: "thr_1",
+        github: "acme/widget",
+        hookId: "missing",
+      }),
+    /No pre-commit hook named "missing"/,
+  );
+
+  await harness.lifecycle.dispose();
+});
+
+test("runGitHook runs a raw git pre-commit hook through git hook run", async () => {
+  const { bb, harness, execCalls } = makeHookHost({
+    hooks: [{ id: "pre-commit", name: "pre-commit", source: "git-hook" }],
+    onPreCommit: () => {
+      throw new Error("should not call pre-commit");
+    },
+    rawHookResult: { exitCode: 1, stdout: "", stderr: "raw hook rejected\n" },
+  });
+  await plugin(bb);
+  const res = await harness.behavior.callRpc("runGitHook", {
+    threadId: "thr_1",
+    github: "acme/widget",
+    hookId: "pre-commit",
+  });
+  assert.equal(res.result.status, "fail");
+  assert.equal(res.result.outputTail, "raw hook rejected");
+  const call = execCalls.find((input) => input.tool === "git" && input.args[0] === "hook");
+  assert.deepEqual(call.args, ["hook", "run", "pre-commit"]);
+  await harness.lifecycle.dispose();
+});
+
+test("commit runs hooks sequentially, restages formatter fixes, and skips git's duplicate hook run", async () => {
+  const hooks = [
+    { id: "format", name: "Format", source: "pre-commit" },
+    { id: "test", name: "Tests", source: "pre-commit" },
+  ];
+  const preCommitCalls = [];
+  const { bb, harness, execCalls } = makeHookHost({
+    hooks,
+    onPreCommit: (input) => {
+      preCommitCalls.push(input);
+      if (input.args[1] === "format") {
+        return {
+          exitCode: 1,
+          stdout: "format....................................................Failed\n- hook id: format\n- files were modified by this hook\n",
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "test..........................................................Passed\n", stderr: "" };
+    },
+  });
+  await plugin(bb);
+
+  const res = await harness.behavior.callRpc("runGitAction", {
+    threadId: "thr_1",
+    actionId: "act-hooks",
+    github: "acme/widget",
+    action: "commit",
+    commitMessage: "Gate commits on hooks",
+  });
+
+  assert.equal(res.commit.status, "created");
+  assert.deepEqual(
+    res.commit.hooks?.map((hook) => [hook.hookId, hook.status]),
+    [
+      ["format", "fixed"],
+      ["test", "pass"],
+    ],
+  );
+  assert.deepEqual(preCommitCalls.map((call) => call.args), [
+    ["run", "format"],
+    ["run", "test"],
+  ]);
+  const addCalls = execCalls.filter((call) => call.tool === "git" && call.args[0] === "add");
+  assert.equal(addCalls.length, 2, "initial stage plus restage after formatter fix");
+  const commitCall = execCalls.find((call) => call.tool === "git" && call.args[0] === "commit");
+  assert.ok(commitCall.args.includes("--no-verify"));
+  assert.equal(commitCall.stdin, "Gate commits on hooks");
+
+  const hookSignals = harness.realtimeSignals
+    .filter((signal) => signal.channel === "merge-requests-git-progress")
+    .map((signal) => signal.payload)
+    .filter((payload) => payload.hook != null)
+    .map((payload) => [payload.hook.hookId, payload.hook.status]);
+  assert.deepEqual(hookSignals, [
+    ["format", "running"],
+    ["format", "fixed"],
+    ["test", "running"],
+    ["test", "pass"],
+  ]);
+
+  await harness.lifecycle.dispose();
+});
+
+test("a failing hook blocks the commit before git commit runs", async () => {
+  const { bb, harness, execCalls, state } = makeHookHost({
+    hooks: [{ id: "lint", name: "Lint", source: "pre-commit" }],
+    onPreCommit: () => ({
+      exitCode: 1,
+      stdout: "lint..........................................................Failed\n- hook id: lint\n- exit code: 1\nsrc/a.ts:1: bad lint\n",
+      stderr: "",
+    }),
+  });
+  await plugin(bb);
+
+  await assert.rejects(
+    () =>
+      harness.behavior.callRpc("runGitAction", {
+        threadId: "thr_1",
+        actionId: "act-fail",
+        github: "acme/widget",
+        action: "commit",
+        commitMessage: "Should not land",
+      }),
+    /Pre-commit hook failed: lint/,
+  );
+  assert.equal(state.committed, false);
+  assert.equal(
+    execCalls.some((call) => call.tool === "git" && call.args[0] === "commit"),
+    false,
+  );
+
+  await harness.lifecycle.dispose();
+});

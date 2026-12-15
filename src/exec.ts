@@ -96,6 +96,15 @@ export class HostRunner {
     return result;
   }
 
+  async discoverHooks(cwd: string): Promise<
+    { id: string; name: string; source: "pre-commit" | "git-hook" }[]
+  > {
+    const result = await this.bb.hosts.experimental_client({
+      contract: hostContract,
+    }).call("discoverHooks", { cwd }, { hostId: this.hostId, timeoutMs: 15_000 });
+    return result.hooks;
+  }
+
   /** Run a tool that answers with JSON on stdout; the caller owns failure mapping. */
   async runJson<T>(input: RunInput): Promise<T> {
     const result = await this.run(input);
